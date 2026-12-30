@@ -367,7 +367,7 @@ export function renderGridView(
   y: number,
   width: number,
   height: number,
-  entries: Entry[],
+  entries: readonly Entry[],
   cursor: number,
   scrollRow: number,
   iconSet: IconSet,
@@ -376,12 +376,13 @@ export function renderGridView(
   bookmarks: ReadonlySet<string> = EMPTY_BOOKMARKS,
   gitStatuses: ReadonlyMap<string, GitStatus | null> = EMPTY_GIT_STATUSES,
   filterQuery: string | null = null,
-): void {
-  if (width <= 0 || height <= 0 || entries.length === 0) return;
-  const layout = computeGridLayout(
+  // Measures every entry, so a caller that already has it should pass it in.
+  layout: GridLayout = computeGridLayout(
     width,
     entries.map((e) => entryDisplayWidth(e, bookmarks, gitStatuses)),
-  );
+  ),
+): void {
+  if (width <= 0 || height <= 0 || entries.length === 0) return;
   if (layout.columns === 0) return;
   const rows = gridRowCount(entries.length, layout.columns);
 

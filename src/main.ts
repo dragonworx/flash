@@ -58,6 +58,7 @@ import {
   renderStatusBar,
 } from "./ui/chrome.ts";
 import {
+  type GridLayout,
   clampGridScroll,
   computeGridLayout,
   entryDisplayWidth,
@@ -305,13 +306,33 @@ if (
 // changes so a stale offset from a taller grid never leaks into a new one.
 let gridScrollRow = 0;
 
+// Laying out the grid measures every entry, so keep the last result for as
+// long as everything it was measured from is the same.
+let gridLayoutMemo: { key: unknown[]; layout: GridLayout } | null = null;
+
+function gridLayoutFor(width: number): GridLayout {
+  const entries = store.visibleEntries();
+  const bookmarks = store.bookmarkedPaths();
+  const key = [width, entries, bookmarks, store.gitStatusRevision()];
+  if (gridLayoutMemo?.key.every((v, i) => v === key[i])) {
+    return gridLayoutMemo.layout;
+  }
+  const gitStatuses = store.gitStatuses();
+  const layout = computeGridLayout(
+    width,
+    entries.map((e) => entryDisplayWidth(e, bookmarks, gitStatuses)),
+  );
+  gridLayoutMemo = { key, layout };
+  return layout;
+}
+
 function draw(screen: Screen): void {
   const w = Math.max(screen.columns, 1);
   const h = Math.max(screen.rows, 1);
   screen.clear();
 
   const state = store.getState();
-  const frame = computeFrame(w, h, state.view);
+  const frame = computeFrame(h, state.view);
 
   renderBanner(
     screen,
@@ -355,10 +376,7 @@ function draw(screen: Screen): void {
       const entries = store.visibleEntries();
       const bookmarks = store.bookmarkedPaths();
       const gitStatuses = store.gitStatuses();
-      const layout = computeGridLayout(
-        contentWidth,
-        entries.map((e) => entryDisplayWidth(e, bookmarks, gitStatuses)),
-      );
+      const layout = gridLayoutFor(contentWidth);
       const rows = gridRowCount(entries.length, layout.columns);
       const cursorRow = layout.columns > 0 ? state.cursor % rows : 0;
       gridScrollRow = clampGridScroll(
@@ -382,6 +400,7 @@ function draw(screen: Screen): void {
         bookmarks,
         gitStatuses,
         state.filter?.query ?? null,
+        layout,
       );
     } else if (listLayout !== null) {
       store.ensureVisible(frame.listHeight);
@@ -411,9 +430,8 @@ function draw(screen: Screen): void {
   if (frame.footerRuleY !== null) renderRule(screen, frame.footerRuleY, w);
   if (frame.statusY !== null) {
     if (state.filter) {
-      const matchCount = store
-        .visibleEntries()
-        .filter((e) => e.name !== "..").length;
+      const list = store.visibleEntries();
+      const matchCount = list.length - (list[0]?.name === ".." ? 1 : 0);
       renderFilterBar(
         screen,
         0,
@@ -652,12 +670,7 @@ function handleNavigate(dir: "up" | "down" | "left" | "right"): void {
   }
 
   const entries = store.visibleEntries();
-  const bookmarks = store.bookmarkedPaths();
-  const gitStatuses = store.gitStatuses();
-  const layout = computeGridLayout(
-    Math.max(screen.columns - 1, 0),
-    entries.map((e) => entryDisplayWidth(e, bookmarks, gitStatuses)),
-  );
+  const layout = gridLayoutFor(Math.max(screen.columns - 1, 0));
   if (layout.columns === 0) return;
   const rows = gridRowCount(entries.length, layout.columns);
   const next = moveGridCursor(
@@ -686,7 +699,6 @@ input.onKey((key: Key) => {
       break;
     case "pageMove": {
       const frame = computeFrame(
-        Math.max(screen.columns, 1),
         Math.max(screen.rows, 1),
         store.getState().view,
       );
@@ -793,10 +805,8 @@ input.onKey((key: Key) => {
       store.clearMarks();
       break;
     case "closeOverlay": {
-      // A progress overlay (paste/cut/delete) closing means cancelling the
-      // in-flight job, not a bare dismiss — `cancelOperation()` aborts
-      // whichever of paste's/delete's AbortControllers `state/store.ts` has
-      // staged. Every other overlay just closes.
+      // Closing a progress overlay means cancelling the in-flight job, not
+      // a bare dismiss. Every other overlay just closes.
       const overlay = store.getState().overlay;
       if (overlay?.kind === "progress") store.cancelOperation();
       else if (overlay?.kind === "prompt") store.cancelPrompt();
@@ -912,6 +922,11 @@ input.onKey((key: Key) => {
     case "closeFilter":
       store.closeFilter();
       break;
+    case "pasteText":
+      store.pasteText(action.text);
+      break;
+    default:
+      action satisfies never; // a new Action must be handled above
   }
 });
 
@@ -935,7 +950,10 @@ input.onFocus((focused) => {
 // theme switch (macOS dark/light, an iTerm2 profile change, ...) to ever be
 // picked up at all, rather than only detecting the background once at
 // startup and leaving it stale for the rest of the session.
+let lastBgColor: number | null = null;
 input.onBgColor((color) => {
+  if (color === lastBgColor) return;
+  lastBgColor = color;
   setDetectedBackground(color);
   requestRepaint();
 });

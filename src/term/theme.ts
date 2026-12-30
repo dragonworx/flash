@@ -294,6 +294,20 @@ export function isIconSet(value: string): value is IconSet {
 
 export type RowMarkState = "none" | "marked" | "cut" | "copied";
 
+// Clipboard membership is asked once per visible row per frame, and the
+// clipboard can hold tens of thousands of paths. The Store replaces the
+// array rather than mutating it, so its identity is a safe key.
+const clipboardSets = new WeakMap<string[], Set<string>>();
+
+function clipboardHas(paths: string[], path: string): boolean {
+  let set = clipboardSets.get(paths);
+  if (!set) {
+    set = new Set(paths);
+    clipboardSets.set(paths, set);
+  }
+  return set.has(path);
+}
+
 /**
  * Combined mark/clipboard status for one entry's absolute path. Takes the
  * clipboard as a small structural type rather than importing
@@ -306,7 +320,7 @@ export function rowMarkState(
   marked: ReadonlySet<string>,
   clipboard: { mode: "copy" | "cut"; paths: string[] } | null,
 ): RowMarkState {
-  if (clipboard?.paths.includes(path)) {
+  if (clipboard && clipboardHas(clipboard.paths, path)) {
     return clipboard.mode === "cut" ? "cut" : "copied";
   }
   return marked.has(path) ? "marked" : "none";

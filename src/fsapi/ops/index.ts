@@ -1,11 +1,9 @@
 // fsapi/ops/index.ts — the small primitives the plan groups here: a
 // recursive `remove()` and a single-directory `mkdir()`.
 //
-// `remove()` exists now because Phase 5b's move needs it: the EXDEV
-// fallback in `ops/move.ts` deletes a source only after `copyAll` has
-// verified it copied in full (see move.ts's file header), and this is what
-// actually does that deletion. Phase 7's delete command will call it again
-// later through the confirm overlay and the same job queue, which is why it
+// `remove()` is Phase 7's delete command, called through the confirm overlay
+// and the job queue. (`ops/move.ts` deliberately does not use it: a cut may
+// only delete what it copied, not whatever the live tree holds by then.) It
 // is cancellable and yielding rather than a bare `rm(..., {recursive:
 // true})` — a delete of a large tree must not freeze the renderer any more
 // than a copy does, per the plan's Phase 1 invariant.
@@ -31,8 +29,12 @@
 // overlay before it even has a chance to show "cancel this," which defeats
 // the point of asking first.
 
+import type { Dirent } from "node:fs";
 import { mkdir as fsMkdir, lstat, readdir, rm, rmdir } from "node:fs/promises";
 import { join } from "node:path";
+
+/** Concurrent `lstat`s per batch in `dirSize`. */
+const STAT_BATCH_SIZE = 64;
 
 export type RemoveOptions = {
   signal?: AbortSignal;
@@ -160,28 +162,33 @@ export async function dirSize(
 
   async function walk(dir: string): Promise<void> {
     if (signal?.aborted) return;
-    let children: string[];
+    let children: Dirent[];
     try {
-      children = await readdir(dir);
+      children = await readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
-    for (const child of children) {
+    const subdirs = children.filter((c) => c.isDirectory());
+    const others = children.filter((c) => !c.isDirectory());
+
+    for (let i = 0; i < others.length; i += STAT_BATCH_SIZE) {
       if (signal?.aborted) return;
-      const full = join(dir, child);
-      let isDir = false;
-      try {
-        const st = await lstat(full);
-        isDir = st.isDirectory();
-        if (!isDir) total += st.size;
-      } catch {
-        continue;
-      }
-      if (isDir) {
-        await Promise.resolve(); // yield between directories — see the file header
-        await walk(full);
-      }
+      const batch = others.slice(i, i + STAT_BATCH_SIZE);
+      const stats = await Promise.all(
+        batch.map((c) => lstat(join(dir, c.name)).catch(() => null)),
+      );
+      // Summed here, not inside the callbacks: `total += await ...` in
+      // concurrent callbacks loses updates.
+      stats.forEach((st, j) => {
+        const child = batch[j];
+        if (!st || !child) return;
+        // Some filesystems don't report types in readdir; lstat decides.
+        if (st.isDirectory()) subdirs.push(child);
+        else total += st.size;
+      });
     }
+
+    for (const sub of subdirs) await walk(join(dir, sub.name));
   }
 
   await walk(target);

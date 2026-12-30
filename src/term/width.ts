@@ -26,10 +26,41 @@
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
+// ── character classes ──
+
+const PLAIN_ASCII = /^[\x20-\x7e]*$/;
+
+/**
+ * True when `s` is only printable ASCII: one column and one grapheme per
+ * character, so callers can skip segmentation and measurement entirely.
+ */
+export function isPlainAscii(s: string): boolean {
+  return PLAIN_ASCII.test(s);
+}
+
+// C1 controls (some terminals treat U+009B as CSI) and the bidi controls,
+// which let a filename display as something other than what it is. These
+// count as zero width, and `Screen.put` drops zero-width graphemes. The
+// segmenter always isolates each of them in its own grapheme, so one can
+// never ride along inside a visible cluster. ZWJ, combining marks, and
+// variation selectors are not in this set.
+const HIDDEN_CONTROLS =
+  /[\u0080-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+/;
+
 // ── width ──
 
 /** Column width of `s` as it would render in a terminal. */
 export function stringWidth(s: string): number {
+  if (isPlainAscii(s)) return s.length;
+  if (!HIDDEN_CONTROLS.test(s)) return visibleWidth(s);
+  // Measured piecewise, not with the controls deleted, so the characters on
+  // either side of one don't combine into a cluster that isn't really there.
+  let total = 0;
+  for (const part of s.split(HIDDEN_CONTROLS)) total += visibleWidth(part);
+  return total;
+}
+
+function visibleWidth(s: string): number {
   if (typeof Bun !== "undefined" && typeof Bun.stringWidth === "function") {
     return Bun.stringWidth(s);
   }
@@ -38,6 +69,7 @@ export function stringWidth(s: string): number {
 
 /** Split `s` into user-perceived characters (grapheme clusters). */
 export function graphemes(s: string): string[] {
+  if (isPlainAscii(s)) return s.split("");
   const out: string[] = [];
   for (const { segment } of segmenter.segment(s)) out.push(segment);
   return out;

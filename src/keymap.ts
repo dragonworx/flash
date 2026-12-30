@@ -45,7 +45,7 @@
 // Action's comment below for why grid mode needs the literal arrow keys to
 // mean "move the cursor" instead.
 
-import type { AppState } from "./state/store.ts";
+import type { AppState, Overlay } from "./state/store.ts";
 import type { Key } from "./term/input.ts";
 
 export type Action =
@@ -122,9 +122,7 @@ export type Action =
   // overlay is the first real `AppState.overlay` value, so arm 1 below is
   // no longer only theoretical (see main.ts's handling of it: it cancels an
   // in-flight paste rather than a bare close, since a progress overlay
-  // isn't just cosmetic). `leaveArchive` (Phase 8) is still unreachable
-  // today (see the guards below) but typed so the table above compiles
-  // against it.
+  // isn't just cosmetic). `leaveArchive` is Escape at an archive's root.
   | { type: "closeOverlay" }
   | { type: "clearMarks" }
   | { type: "leaveArchive" }
@@ -187,7 +185,12 @@ export type Action =
   | { type: "startFilter" }
   | { type: "filterChar"; ch: string }
   | { type: "filterBackspace" }
-  | { type: "closeFilter" };
+  | { type: "closeFilter" }
+  // A bracketed paste. `text` is non-empty and already stripped of newlines
+  // and control characters (term/input.ts). It never goes through
+  // `BINDINGS`, so pasted characters can't trigger commands; only an open
+  // prompt or filter should act on it.
+  | { type: "pasteText"; text: string };
 
 // ── the bindings table ──
 //
@@ -526,7 +529,7 @@ export const ESCAPE_HELP: {
   category: BindingCategory;
 } = {
   display: ["Esc"],
-  description: "Close overlay > clear marks/clipboard > leave archive > go up",
+  description: "Close overlay > filter > marks/clipboard > archive > go up",
   category: "navigation",
 };
 
@@ -563,9 +566,9 @@ export function resolveEscape(state: AppState): Action {
 // runs) — including ones that mean something in the plain navigation table
 // below, like `r` or `q`. That is deliberate: typing "rename" into the
 // rename prompt must type the letters "r", "e", "n", "a", "m", "e", not
-// re-trigger `startRename` or quit the app. `resolveAction` checks
-// `state.overlay?.kind` for exactly this reason, ahead of the ctrl+c/ctrl+a
-// checks and the main switch.
+// re-trigger `startRename` or quit the app. `resolveAction` hands an open
+// overlay the key (`resolveOverlayKey`) ahead of the filter and `BINDINGS`
+// for exactly this reason.
 
 // Named keys a prompt field never types literally — everything else with
 // `ctrl: false, alt: false` is treated as a printable grapheme to insert
@@ -858,6 +861,40 @@ function resolveFilterKey(key: Key): Action | null {
   }
 }
 
+// ── overlay dispatch ──
+
+function assertNever(value: never): never {
+  throw new Error(`unhandled overlay: ${JSON.stringify(value)}`);
+}
+
+/**
+ * An open overlay captures every key. The exhaustive default makes a new
+ * overlay kind a type error here until it says what its keys do, rather than
+ * letting them reach `BINDINGS` behind it.
+ */
+function resolveOverlayKey(key: Key, overlay: Overlay): Action | null {
+  switch (overlay.kind) {
+    case "prompt":
+      return resolvePromptKey(key);
+    case "confirm":
+      return resolveConfirmKey(key);
+    case "permissions":
+      return resolvePermissionsKey(key);
+    case "help":
+      return resolveHelpKey(key);
+    case "preview":
+      return resolvePreviewKey(key);
+    case "bookmarks":
+      return resolveBookmarksKey(key);
+    case "progress":
+      // Only Escape (handled before this) does anything while a job runs:
+      // quitting mid-copy would leave partial files behind.
+      return null;
+    default:
+      return assertNever(overlay);
+  }
+}
+
 // ── the rest of the bindings: driven entirely by `BINDINGS` above ──
 
 /**
@@ -868,14 +905,13 @@ function resolveFilterKey(key: Key): Action | null {
  * this key.
  */
 export function resolveAction(key: Key, state: AppState): Action | null {
+  if (key.paste !== undefined)
+    return key.paste === "" ? null : { type: "pasteText", text: key.paste };
   if (key.name === "escape") return resolveEscape(state);
+  // Before the filter: an overlay can open while a filter is active (Enter
+  // on a match opens a preview), and it is on top.
+  if (state.overlay) return resolveOverlayKey(key, state.overlay);
   if (state.filter) return resolveFilterKey(key);
-  if (state.overlay?.kind === "prompt") return resolvePromptKey(key);
-  if (state.overlay?.kind === "confirm") return resolveConfirmKey(key);
-  if (state.overlay?.kind === "permissions") return resolvePermissionsKey(key);
-  if (state.overlay?.kind === "help") return resolveHelpKey(key);
-  if (state.overlay?.kind === "preview") return resolvePreviewKey(key);
-  if (state.overlay?.kind === "bookmarks") return resolveBookmarksKey(key);
   for (const binding of BINDINGS) {
     if (binding.matches(key)) return binding.action(key);
   }

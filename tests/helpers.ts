@@ -35,3 +35,20 @@ export function removeBrokenSymlink(): void {
     // Already gone — fine.
   }
 }
+
+/**
+ * Wait for background work (a size walk, a git status) by polling its
+ * visible result, so a test takes as long as the work does and no longer.
+ */
+export async function until(
+  condition: () => boolean,
+  timeoutMs = 2000,
+): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  while (!condition()) {
+    if (performance.now() > deadline) {
+      throw new Error(`condition not met within ${timeoutMs}ms: ${condition}`);
+    }
+    await Bun.sleep(5);
+  }
+}

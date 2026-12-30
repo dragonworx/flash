@@ -66,7 +66,9 @@
 // ── limits ──
 //
 // No ZIP64 (archives over 4GB or with more than 65,535 entries) and no
-// encryption — both fflate limitations, not addressed here. `listZip()`
+// encryption — both fflate limitations, not addressed here. fflate doesn't
+// refuse to WRITE such an archive either: it silently wraps the 16-bit count
+// and 32-bit offsets, so `createZip()` rejects one up front. `listZip()`
 // detects a ZIP64 archive from its End Of Central Directory record (a
 // 0xffffffff sentinel in the size/offset/count fields, or a ZIP64 locator
 // immediately before it) and throws a clear error rather than silently
@@ -86,10 +88,13 @@ import {
   readFile,
   readdir,
   realpath,
+  rmdir,
   unlink,
 } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { Unzip, UnzipInflate, Zip, ZipDeflate, unzipSync } from "fflate";
+// Types only: loading fflate costs 15-22ms, so the functions below import it
+// on first use instead of charging every startup for it.
+import type { ZipDeflate } from "fflate";
 
 // ── shared types ──
 
@@ -259,7 +264,11 @@ const DEFAULT_FILE_MODE = 0o100644;
 export async function listZip(zipPath: string): Promise<ZipEntryMeta[]> {
   const buf = await readFile(zipPath);
   const u8 = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  // Before `unzipSync`, which would trust a forged ZIP64 entry count and
+  // loop up to 2^32 times over it.
+  const { cdOffset, cdSize } = findEocd(u8);
 
+  const { unzipSync } = await import("fflate");
   const collected: {
     name: string;
     size: number;
@@ -280,7 +289,6 @@ export async function listZip(zipPath: string): Promise<ZipEntryMeta[]> {
     },
   });
 
-  const { cdOffset, cdSize } = findEocd(u8);
   const meta = readCentralDirectoryMeta(u8, cdOffset, cdSize);
 
   return collected.map((f) => {
@@ -348,9 +356,16 @@ export async function ensureSafeDir(
   return current;
 }
 
+/**
+ * Apply an archive member's permissions — rwx bits only. The mode comes from
+ * an untrusted file, so setuid/setgid/sticky are deliberately dropped: an
+ * archive must not be able to plant a setuid executable. This is why it does
+ * NOT go through ops/chmod.ts's `chmodPreserving`; the explicit mask matters
+ * under Node, whose chmod (unlike Bun's) honours those bits.
+ */
 async function applyMode(path: string, mode: number): Promise<void> {
   try {
-    await fsChmod(path, mode & 0o7777);
+    await fsChmod(path, mode & 0o777);
   } catch {
     // Best-effort, same as ops/copy.ts's applyMode — not worth failing an
     // otherwise-successful extraction over.
@@ -358,6 +373,24 @@ async function applyMode(path: string, mode: number): Promise<void> {
 }
 
 // ── extract ──
+
+/** Write all of `chunk`: a single `write()` may be short (a nearly full
+ * disk), which would otherwise pass for success and truncate the file. */
+async function writeFully(
+  handle: FileHandle,
+  chunk: Uint8Array,
+): Promise<void> {
+  let offset = 0;
+  while (offset < chunk.length) {
+    const { bytesWritten } = await handle.write(
+      chunk,
+      offset,
+      chunk.length - offset,
+    );
+    if (bytesWritten === 0) throw new Error("write made no progress");
+    offset += bytesWritten;
+  }
+}
 
 export type ExtractOptions = {
   signal?: AbortSignal;
@@ -395,14 +428,39 @@ function isWanted(name: string, members: string[] | undefined): boolean {
  * `ops/copy.ts`'s `copyLargeFile`. Files that had already finished before
  * the cancel land are left in place — again matching `ops/copy.ts`, which
  * stops *between* units rather than rolling back everything already done.
+ *
+ * A corrupt or unreadable archive is reported through `errors`, not thrown.
+ * When there were errors and nothing at all was extracted, `destDir` itself
+ * is removed if it is empty.
  */
 export async function extractZip(
   zipPath: string,
   destDir: string,
   opts: ExtractOptions = {},
 ): Promise<ExtractOutcome> {
+  const outcome = await extractInto(zipPath, destDir, opts);
+  if (outcome.extractedCount === 0 && outcome.errors.length > 0) {
+    await rmdir(destDir).catch(() => {}); // only ever removes an empty one
+  }
+  return outcome;
+}
+
+async function extractInto(
+  zipPath: string,
+  destDir: string,
+  opts: ExtractOptions,
+): Promise<ExtractOutcome> {
   const { signal, onProgress, members } = opts;
-  const allEntries = await listZip(zipPath);
+  let allEntries: ZipEntryMeta[];
+  try {
+    allEntries = await listZip(zipPath);
+  } catch (err) {
+    return {
+      extractedCount: 0,
+      errors: [{ path: zipPath, message: errorMessage(err) }],
+      cancelled: false,
+    };
+  }
   const wanted = allEntries.filter((e) => isWanted(e.name, members));
 
   const destRootAbs = resolve(destDir);
@@ -534,6 +592,11 @@ export async function extractZip(
  * also happens to be what makes an abort actually land mid-file rather
  * than only between whole `Unzip.push()` calls — see the cancellation
  * test, which fails without this.
+ *
+ * Every target is settled through `onFileDone` exactly once unless the run
+ * was cancelled: a member's first failure closes and removes its partial file
+ * and ignores whatever fflate still delivers for it, and a member the archive
+ * data never completed is reported as damaged at the end.
  */
 async function streamExtractFiles(
   zipPath: string,
@@ -542,44 +605,57 @@ async function streamExtractFiles(
   onBytes: (name: string, n: number) => void,
   onFileDone: (name: string, ok: boolean, message?: string) => void,
 ): Promise<{ cancelled: boolean }> {
+  const { Unzip, UnzipInflate } = await import("fflate");
   const handles = new Map<string, FileHandle>();
   const fileChains = new Map<string, Promise<void>>();
+  const settled = new Set<string>();
   let pending: Promise<void>[] = [];
   let cancelled = false;
+
+  const discardPartial = async (name: string): Promise<void> => {
+    const handle = handles.get(name);
+    if (!handle) return; // never opened by us, so nothing of ours to remove
+    handles.delete(name);
+    await handle.close().catch(() => {});
+    const target = targets.get(name);
+    if (target) await unlink(target.targetPath).catch(() => {});
+  };
 
   const unzip = new Unzip((file) => {
     const target = targets.get(file.name);
     if (!target) return; // never start() -> fflate never decompresses it
     file.ondata = (err, chunk, final) => {
-      if (err) {
-        onFileDone(file.name, false, errorMessage(err));
-        return;
-      }
       const prior = fileChains.get(file.name) ?? Promise.resolve();
       const next = prior.then(async () => {
         if (signal?.aborted) return; // leave this chunk unwritten — cleanup below removes the partial file
-        let handle = handles.get(file.name);
+        if (settled.has(file.name)) return;
         try {
+          if (err) throw err;
+          let handle = handles.get(file.name);
           if (!handle) {
+            // Private until applyMode() below: the member's real mode may be
+            // stricter than the umask default.
             handle = await open(
               target.targetPath,
               fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+              0o600,
             );
             handles.set(file.name, handle);
           }
           if (chunk.length > 0) {
-            await handle.write(chunk, 0, chunk.length);
+            await writeFully(handle, chunk);
             onBytes(file.name, chunk.length);
           }
           if (final) {
-            handles.delete(file.name);
             await handle.close();
+            handles.delete(file.name);
             await applyMode(target.targetPath, target.mode);
+            settled.add(file.name);
             onFileDone(file.name, true);
           }
         } catch (writeErr) {
-          handles.delete(file.name);
-          await handle?.close().catch(() => {});
+          settled.add(file.name);
+          await discardPartial(file.name);
           onFileDone(file.name, false, errorMessage(writeErr));
         }
       });
@@ -590,13 +666,11 @@ async function streamExtractFiles(
   });
   unzip.register(UnzipInflate);
 
+  let damage = "missing or incomplete in the archive data";
   const rs = createReadStream(zipPath);
   try {
     for await (const chunk of rs as AsyncIterable<Buffer>) {
-      if (signal?.aborted) {
-        cancelled = true;
-        break;
-      }
+      if (signal?.aborted) break;
       unzip.push(
         new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
         false,
@@ -606,20 +680,21 @@ async function streamExtractFiles(
         pending = [];
       }
     }
-    if (!cancelled) {
-      unzip.push(new Uint8Array(0), true);
-      if (pending.length > 0) await Promise.all(pending);
-    }
+    if (!signal?.aborted) unzip.push(new Uint8Array(0), true);
+  } catch (err) {
+    // fflate throws out of push() on data it can't parse (or a compression
+    // method it doesn't know); the read itself can fail too.
+    damage = errorMessage(err);
   } finally {
     rs.destroy();
   }
+  await Promise.all(pending);
 
-  if (cancelled) {
-    for (const [name, handle] of handles) {
-      await handle.close().catch(() => {});
-      const target = targets.get(name);
-      if (target) await unlink(target.targetPath).catch(() => {});
-    }
+  for (const name of targets.keys()) {
+    if (settled.has(name)) continue;
+    await discardPartial(name);
+    if (signal?.aborted) cancelled = true;
+    else onFileDone(name, false, damage);
   }
 
   return { cancelled };
@@ -719,40 +794,82 @@ async function planCreate(sources: string[]): Promise<{
   return { entries, bytes, errors };
 }
 
-const CREATE_CHUNK_BYTES = 1024 * 1024; // 1MB, same order as ops/copy.ts's stream chunk
+// Each chunk deflates synchronously, blocking input for as long as it takes:
+// ~5ms at this size, against 35ms (136ms worst) at 1MB, for equal throughput.
+const CREATE_CHUNK_BYTES = 128 * 1024;
+
+// 0xffff entries or a 0xffffffff size/offset are ZIP64 sentinels, which
+// fflate cannot write — see "limits" in the file header.
+const MAX_ENTRIES = 65_534;
+const MAX_ARCHIVE_BYTES = 0xffffffff;
+
+/** Why these entries can't be written without ZIP64, or null if they can.
+ * Sizes are an upper bound (as if nothing compresses), so a passing plan can
+ * never produce an out-of-range offset. */
+export function zip64Reason(
+  entries: readonly { memberName: string; size: number }[],
+): string | null {
+  if (entries.length > MAX_ENTRIES) {
+    return `too many items for a zip archive (${entries.length.toLocaleString("en-US")}, the limit is 65,534)`;
+  }
+  let upperBound = 22; // end of central directory
+  for (const e of entries) {
+    // Local header 30 + data descriptor 16 + central record 46, the name
+    // twice, and deflate's own overhead on incompressible data (5 bytes per
+    // stored block, well under 0.1%).
+    upperBound +=
+      92 +
+      2 * Buffer.byteLength(e.memberName) +
+      e.size +
+      Math.ceil(e.size / 1000) +
+      64;
+  }
+  return upperBound >= MAX_ARCHIVE_BYTES
+    ? "too large for a zip archive (the limit is 4 GiB)"
+    : null;
+}
 
 /** Stream one file's content into its `ZipDeflate`, chunk by chunk, so a
  * large file yields and can be cancelled mid-file instead of only between
- * files — the same shape as ops/copy.ts's `copyLargeFile`. */
+ * files — the same shape as ops/copy.ts's `copyLargeFile`.
+ *
+ * Reads exactly `size` bytes, the size it was planned at: a file that grew
+ * meanwhile (a live log) is archived up to there, and one that shrank throws,
+ * because its member could never be completed. `afterChunk` is awaited after
+ * each push, for output backpressure and errors. */
 async function pushFileContent(
   zf: ZipDeflate,
   absSrc: string,
+  size: number,
   signal: AbortSignal | undefined,
   onBytes: (n: number) => void,
+  afterChunk: () => Promise<void>,
 ): Promise<void> {
   const handle = await open(absSrc, "r");
   try {
-    const st = await handle.stat();
-    if (st.size === 0) {
+    if (size === 0) {
       zf.push(new Uint8Array(0), true);
       return;
     }
-    const buffer = Buffer.allocUnsafe(Math.min(CREATE_CHUNK_BYTES, st.size));
+    const buffer = Buffer.allocUnsafe(Math.min(CREATE_CHUNK_BYTES, size));
     let position = 0;
-    for (;;) {
+    while (position < size) {
       if (signal?.aborted) throw new ArchiveAbortedError();
       const { bytesRead } = await handle.read(
         buffer,
         0,
-        buffer.length,
+        Math.min(buffer.length, size - position),
         position,
       );
-      if (bytesRead === 0) break;
+      if (bytesRead === 0) {
+        throw new Error(
+          `file shrank while being archived (${position} of ${size} bytes read)`,
+        );
+      }
       position += bytesRead;
-      const final = position >= st.size;
-      zf.push(buffer.subarray(0, bytesRead), final);
+      zf.push(buffer.subarray(0, bytesRead), position === size);
       onBytes(bytesRead);
-      await Promise.resolve(); // yield between chunks
+      await afterChunk();
     }
   } finally {
     await handle.close();
@@ -775,6 +892,10 @@ async function pushFileContent(
  * applies it to individual files. A source that fails during the initial
  * walk (planCreate, before any stream was opened for it) is safe to just
  * skip and report, since nothing was ever added to the archive for it.
+ *
+ * Output failures (unwritable directory, full disk, `zipPath` already
+ * existing — it is never overwritten) and archives that would need ZIP64 are
+ * likewise reported through `errors` with `addedCount: 0`, not thrown.
  */
 export async function createZip(
   zipPath: string,
@@ -789,11 +910,49 @@ export async function createZip(
     return { addedCount: 0, errors, cancelled: true };
   }
 
-  const ws = createWriteStream(zipPath);
+  const tooBig = zip64Reason(entries);
+  if (tooBig) {
+    errors.push({ path: zipPath, message: tooBig });
+    return { addedCount: 0, errors, cancelled: false };
+  }
+
+  const { Zip, ZipDeflate } = await import("fflate");
+
+  const ws = createWriteStream(zipPath, { flags: "wx" }); // never overwrite
+  let streamFailed = false;
   const finished = new Promise<void>((res, rej) => {
     ws.on("finish", res);
-    ws.on("error", rej);
+    ws.on("error", (err) => {
+      streamFailed = true;
+      rej(err);
+    });
   });
+  // Marked handled now: the stream can fail long before anything awaits
+  // `finished`, and an unhandled rejection takes the whole app down.
+  finished.catch(() => {});
+
+  try {
+    await Promise.race([
+      new Promise<void>((res) => ws.once("open", () => res())),
+      finished,
+    ]);
+  } catch (err) {
+    // Not ours to unlink: on EEXIST it is somebody else's file.
+    errors.push({ path: zipPath, message: errorMessage(err) });
+    return { addedCount: 0, errors, cancelled: false };
+  }
+
+  /** Wait out backpressure; throws if the output stream has failed (after
+   * which "drain" would never come). */
+  const outputReady = async (): Promise<void> => {
+    if (streamFailed) await finished;
+    if (ws.writableNeedDrain) {
+      await Promise.race([
+        new Promise<void>((res) => ws.once("drain", res)),
+        finished,
+      ]);
+    }
+  };
 
   const zip = new Zip((err, chunk, final) => {
     if (err) {
@@ -807,46 +966,13 @@ export async function createZip(
   let done = 0;
   let bytesDone = 0;
   let addedCount = 0;
-  let cancelled = false;
-  let fatal: ArchiveError | null = null;
+  let currentSrc = zipPath;
 
-  for (const entry of entries) {
-    if (signal?.aborted) {
-      cancelled = true;
-      break;
-    }
-
-    const zf = new ZipDeflate(entry.memberName, { level: 6 });
-    zf.os = 3;
-    zf.attrs = entry.mode << 16;
-    zf.mtime = new Date(entry.mtimeMs);
-    zip.add(zf);
-
-    if (entry.kind === "dir") {
-      zf.push(new Uint8Array(0), true);
-      done++;
-      addedCount++;
-      onProgress?.({
-        done,
-        total,
-        currentPath: entry.absSrc,
-        bytesDone,
-        bytesTotal: bytes,
-      });
-    } else {
-      try {
-        await pushFileContent(zf, entry.absSrc, signal, (n) => {
-          bytesDone += n;
-          onProgress?.({
-            done,
-            total,
-            currentPath: entry.absSrc,
-            bytesDone,
-            bytesTotal: bytes,
-          });
-        });
-        done++;
-        addedCount++;
+  try {
+    for (const entry of entries) {
+      if (signal?.aborted) throw new ArchiveAbortedError();
+      currentSrc = entry.absSrc;
+      const progress = (): void =>
         onProgress?.({
           done,
           total,
@@ -854,35 +980,48 @@ export async function createZip(
           bytesDone,
           bytesTotal: bytes,
         });
-      } catch (err) {
-        if (isAbortError(err)) {
-          // Terminate this member's stream so `zip.end()` below doesn't
-          // hang waiting on it — see the file header's "no partial output"
-          // note. The whole archive is being discarded either way.
-          zf.push(new Uint8Array(0), true);
-          cancelled = true;
-          break;
-        }
+
+      const zf = new ZipDeflate(entry.memberName, { level: 6 });
+      zf.os = 3;
+      zf.attrs = entry.mode << 16;
+      zf.mtime = new Date(entry.mtimeMs);
+      zip.add(zf);
+
+      if (entry.kind === "dir") {
         zf.push(new Uint8Array(0), true);
-        fatal = { path: entry.absSrc, message: errorMessage(err) };
-        break;
+      } else {
+        await pushFileContent(
+          zf,
+          entry.absSrc,
+          entry.size,
+          signal,
+          (n) => {
+            bytesDone += n;
+            progress();
+          },
+          outputReady,
+        );
       }
+      done++;
+      addedCount++;
+      progress();
+      await outputReady();
     }
 
-    if (ws.writableNeedDrain) {
-      await new Promise<void>((res) => ws.once("drain", res));
-    }
-  }
-
-  if (cancelled || fatal) {
+    zip.end();
+    await finished;
+  } catch (err) {
     ws.destroy();
     await unlink(zipPath).catch(() => {});
-    if (fatal) errors.push(fatal);
+    const cancelled = isAbortError(err);
+    if (!cancelled) {
+      errors.push({
+        path: streamFailed ? zipPath : currentSrc,
+        message: errorMessage(err),
+      });
+    }
     return { addedCount: 0, errors, cancelled };
   }
-
-  zip.end();
-  await finished;
 
   return { addedCount, errors, cancelled: false };
 }

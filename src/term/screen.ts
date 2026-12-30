@@ -30,7 +30,7 @@
 // replaced with a single space instead of being clipped mid-glyph.
 
 import * as ansi from "./ansi.ts";
-import { graphemes, stringWidth } from "./width.ts";
+import { graphemes, isPlainAscii, stringWidth } from "./width.ts";
 
 // ── types ──
 
@@ -183,11 +183,22 @@ export class Screen {
     const bg = style.bg ?? NONE;
     const attr = style.attr ?? 0;
 
+    // Most text on screen is plain ASCII: one cell per character, with no
+    // need to segment or measure it.
+    if (isPlainAscii(text)) {
+      const end = Math.min(text.length, this.columns - x);
+      for (let i = Math.max(0, -x); i < end; i++)
+        this.setCell(x + i, y, text.charAt(i), fg, bg, attr, 1);
+      return;
+    }
+
     let col = x;
     for (const g of graphemes(text)) {
       if (col >= this.columns) break;
       const raw = stringWidth(g);
-      if (raw <= 0) continue; // zero-width grapheme: no column to consume
+      // Zero-width grapheme: no column to consume. Also what keeps control
+      // and bidi characters off the terminal (see width.ts).
+      if (raw <= 0) continue;
       const w: 1 | 2 = raw >= 2 ? 2 : 1;
 
       if (col < 0) {

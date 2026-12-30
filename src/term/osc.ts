@@ -23,9 +23,16 @@ export function reportCwd(path: string): string {
   return `${OSC}7;file://${safeHostname()}${encodeURI(path)}${ST}`;
 }
 
-/** OSC 0: set the window/pane title. */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control bytes is the point
+const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]/g;
+
+/**
+ * OSC 0: set the window/pane title. Control characters are stripped: a
+ * directory name may legally contain BEL or ESC, which would end the title
+ * early and leave the rest of the name to run as escape sequences.
+ */
 export function setTitle(title: string): string {
-  return `${OSC}0;${title}${ST}`;
+  return `${OSC}0;${title.replace(CONTROL_CHARS, "")}${ST}`;
 }
 
 /**

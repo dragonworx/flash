@@ -8,12 +8,11 @@
 // denominator is known before the first byte moves rather than growing as
 // it goes, per the plan.
 //
-// Every individual file copies via `copyFile(src, dest, COPYFILE_EXCL)` (or
-// the streamed chunk loop for large files, below), which throws rather than
-// silently overwriting. `ops/guard.ts` already stops a destination
-// directory from being inside its own source tree; `COPYFILE_EXCL` is the
-// backstop against clobbering anything else that happens to already be
-// there — conflict resolution (ops/conflict.ts) is what's supposed to make
+// Every destination file is created with an exclusive open
+// (`createExclusive` below), which throws rather than silently overwriting.
+// `ops/guard.ts` already stops a destination directory from being inside its
+// own source tree; the exclusive create is the backstop against clobbering
+// anything else that happens to already be there — conflict resolution (ops/conflict.ts) is what's supposed to make
 // that never happen, and this is what happens if it's wrong anyway.
 //
 // This `await`s between every entry (and, for large files, inside the
@@ -23,17 +22,21 @@
 // blocking `while (true)`.
 //
 // Returns the list of top-level sources that were verifiably copied in
-// full. Phase 5b's delete-after-verify will consume exactly this list to
-// decide what is safe to remove after a cut: a source with even one failed
+// full, plus the exact entries copied for each. Phase 5b's
+// delete-after-verify consumes exactly these to decide what is safe to
+// remove after a cut: a source with even one failed
 // entry anywhere inside it is deliberately left OUT of that list rather
 // than partially credited, so an aborted or partially-failed cut can never
 // delete more than it actually copied.
+//
+// Destinations stay private (0600/0700) until their contents are complete;
+// the source's own mode is applied last, through `chmodPreserving` because
+// Bun's `chmod` drops setuid/setgid/sticky (see ops/chmod.ts).
 
 import { constants as fsConstants } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import {
   copyFile,
-  chmod as fsChmod,
   lstat,
   mkdir,
   open,
@@ -43,6 +46,7 @@ import {
   symlink,
 } from "node:fs/promises";
 import { join } from "node:path";
+import { chmodPreserving } from "./chmod.ts";
 
 // Files at or below this size copy via a single COPYFILE_EXCL call; larger
 // files stream in chunks so progress updates during the copy and so Esc can
@@ -82,11 +86,31 @@ export type CopyOptions = {
   streamThresholdBytes?: number;
   /** Test-only override of the stream chunk size; see the file header. */
   streamChunkBytes?: number;
+  /** Keep setuid/setgid on regular files. Off for a plain copy, matching
+   * `cp` without `-p`: a copy of someone else's setuid binary must not become
+   * a setuid binary owned by the user. The cross-filesystem move sets it,
+   * because a move must not change the file. Directory setgid/sticky bits are
+   * always kept. */
+  preserveSetid?: boolean;
+};
+
+/** One source entry as it was when the copy was planned. */
+export type CopiedEntry = {
+  kind: "dir" | "file" | "symlink";
+  absSrc: string;
+  size: number; // 0 for dirs/symlinks
+  mtimeMs: number;
 };
 
 export type CopyOutcome = {
   /** `job.src` values whose entire subtree copied with zero errors. */
   copiedSources: string[];
+  /** For each of `copiedSources`, everything that was copied, parents before
+   * their contents. */
+  copiedEntries: Map<string, CopiedEntry[]>;
+  /** Failures, plus at most one warning per job when permissions could not
+   * be applied; that warning alone does not exclude a job from
+   * `copiedSources`. */
   errors: CopyError[];
   cancelled: boolean;
 };
@@ -112,11 +136,8 @@ class CopyAbortedError extends Error {
 
 // ── planning: walk each source tree once ──
 
-type PlanEntry = {
-  kind: "dir" | "file" | "symlink";
-  absSrc: string;
+type PlanEntry = CopiedEntry & {
   absDest: string;
-  size: number; // 0 for dirs/symlinks
   mode: number;
 };
 
@@ -147,11 +168,19 @@ async function planOne(job: CopyJob, destDir: string): Promise<JobPlan> {
         absDest,
         size: 0,
         mode: st.mode,
+        mtimeMs: st.mtimeMs,
       });
       return;
     }
     if (st.isDirectory()) {
-      entries.push({ kind: "dir", absSrc, absDest, size: 0, mode: st.mode });
+      entries.push({
+        kind: "dir",
+        absSrc,
+        absDest,
+        size: 0,
+        mode: st.mode,
+        mtimeMs: st.mtimeMs,
+      });
       let children: string[];
       try {
         children = await readdir(absSrc);
@@ -171,6 +200,7 @@ async function planOne(job: CopyJob, destDir: string): Promise<JobPlan> {
         absDest,
         size: st.size,
         mode: st.mode,
+        mtimeMs: st.mtimeMs,
       });
       bytes += st.size;
       return;
@@ -190,20 +220,64 @@ async function planOne(job: CopyJob, destDir: string): Promise<JobPlan> {
 
 // ── copying one entry ──
 
-async function applyMode(path: string, mode: number): Promise<void> {
-  try {
-    await fsChmod(path, mode & 0o7777);
-  } catch {
-    // Best-effort: preserving permissions is not worth failing an
-    // otherwise-successful copy over (e.g. copying onto a filesystem that
-    // ignores unix mode bits entirely).
-  }
+/** Create `path` privately, failing with EEXIST if anything is already there.
+ * Once this returns the file is ours, so removing it on failure is safe. */
+function createExclusive(path: string): Promise<FileHandle> {
+  return open(
+    path,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+    0o600,
+  );
 }
 
 async function copySmallFile(entry: PlanEntry, onBytes: (n: number) => void) {
-  await copyFile(entry.absSrc, entry.absDest, fsConstants.COPYFILE_EXCL);
+  // Created separately rather than with COPYFILE_EXCL: when `copyFile` fails
+  // there is no telling whether it or someone else created the destination.
+  const destHandle = await createExclusive(entry.absDest);
+  try {
+    await destHandle.close();
+    await copyFile(entry.absSrc, entry.absDest);
+  } catch (err) {
+    await rm(entry.absDest, { force: true }).catch(() => {});
+    throw err;
+  }
   onBytes(entry.size);
-  await applyMode(entry.absDest, entry.mode);
+}
+
+/** The part of `FileHandle` that `writeFully` needs; lets tests fake it. */
+export type WritableHandle = {
+  write(
+    buffer: Buffer,
+    offset: number,
+    length: number,
+    position: number,
+  ): Promise<{ bytesWritten: number }>;
+};
+
+/**
+ * Write the first `length` bytes of `buffer` at `position`. A single
+ * `write` may stop short without an error (a filling disk does this), so
+ * keep going until everything has landed, and throw if no progress is made.
+ */
+export async function writeFully(
+  handle: WritableHandle,
+  buffer: Buffer,
+  length: number,
+  position: number,
+): Promise<void> {
+  let written = 0;
+  while (written < length) {
+    const { bytesWritten } = await handle.write(
+      buffer,
+      written,
+      length - written,
+      position + written,
+    );
+    if (bytesWritten === 0) {
+      throw new Error("short write: destination accepted no more data");
+    }
+    written += bytesWritten;
+  }
 }
 
 /**
@@ -218,10 +292,7 @@ async function copyLargeFile(
   chunkBytes: number,
   onBytes: (n: number) => void,
 ): Promise<void> {
-  const destHandle: FileHandle = await open(
-    entry.absDest,
-    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
-  );
+  const destHandle = await createExclusive(entry.absDest);
   try {
     const srcHandle = await open(entry.absSrc, fsConstants.O_RDONLY);
     try {
@@ -236,21 +307,43 @@ async function copyLargeFile(
           position,
         );
         if (bytesRead === 0) break;
-        await destHandle.write(buffer, 0, bytesRead, null);
+        await writeFully(destHandle, buffer, bytesRead, position);
         position += bytesRead;
         onBytes(bytesRead);
         await Promise.resolve(); // yield between chunks
       }
+      const { size } = await destHandle.stat();
+      if (size !== position) {
+        throw new Error(
+          `incomplete copy: read ${position} bytes but destination has ${size}`,
+        );
+      }
     } finally {
       await srcHandle.close();
     }
+    // Inside the try: some filesystems only report a failed write on close.
+    await destHandle.close();
   } catch (err) {
     await destHandle.close().catch(() => {});
     await rm(entry.absDest, { force: true }).catch(() => {});
     throw err;
   }
-  await destHandle.close();
-  await applyMode(entry.absDest, entry.mode);
+}
+
+/** Best-effort: preserving permissions is not worth failing an otherwise
+ * successful copy over (e.g. onto a filesystem without unix mode bits), so a
+ * failure is collected for `copyAll` to report as a warning. */
+async function applyMode(
+  entry: PlanEntry,
+  modeErrors: CopyError[],
+  preserveSetid: boolean,
+): Promise<void> {
+  const mask = entry.kind === "file" && !preserveSetid ? 0o1777 : 0o7777;
+  try {
+    await chmodPreserving(entry.absDest, entry.mode & mask);
+  } catch (err) {
+    modeErrors.push({ path: entry.absDest, message: errorMessage(err) });
+  }
 }
 
 async function copyEntry(
@@ -262,7 +355,9 @@ async function copyEntry(
 ): Promise<void> {
   switch (entry.kind) {
     case "dir":
-      await mkdir(entry.absDest, { recursive: true });
+      // Not recursive: an existing directory must fail like an existing file
+      // does, never be merged into and then have its mode changed.
+      await mkdir(entry.absDest, { mode: 0o700 });
       return;
     case "symlink": {
       // Recreate the link itself — never follow it. `readlink` on the
@@ -292,21 +387,32 @@ async function copyEntry(
  * (walk-time or copy-time) is excluded from `copiedSources`. Directory
  * modes are applied only after every entry in the job has been visited, so
  * a restrictively-permissioned source directory doesn't block its own
- * children from being written before its mode is copied over.
+ * children from being written before its mode is copied over; a cancel still
+ * applies them to whatever directories exist by then.
  */
 export async function copyAll(
   jobs: CopyJob[],
   opts: CopyOptions,
 ): Promise<CopyOutcome> {
   const { destDir, signal, onProgress } = opts;
+  const preserveSetid = opts.preserveSetid ?? false;
   const streamThresholdBytes =
     opts.streamThresholdBytes ?? DEFAULT_STREAM_THRESHOLD_BYTES;
   const streamChunkBytes = opts.streamChunkBytes ?? DEFAULT_STREAM_CHUNK_BYTES;
 
   const errors: CopyError[] = [];
+  const copiedSources: string[] = [];
+  const copiedEntries = new Map<string, CopiedEntry[]>();
+  const outcome = (cancelled: boolean): CopyOutcome => ({
+    copiedSources,
+    copiedEntries,
+    errors,
+    cancelled,
+  });
+
   const plans: JobPlan[] = [];
   for (const job of jobs) {
-    if (signal?.aborted) return { copiedSources: [], errors, cancelled: true };
+    if (signal?.aborted) return outcome(true);
     const plan = await planOne(job, destDir);
     errors.push(...plan.walkErrors);
     plans.push(plan);
@@ -317,19 +423,23 @@ export async function copyAll(
 
   let bytesDone = 0;
   let done = 0;
-  const copiedSources: string[] = [];
 
   const emit = (currentPath: string): void => {
     onProgress?.({ done, total, currentPath, bytesDone, bytesTotal });
   };
 
   for (const plan of plans) {
-    if (signal?.aborted) return { copiedSources, errors, cancelled: true };
+    if (signal?.aborted) return outcome(true);
     const dirEntries: PlanEntry[] = [];
+    const modeErrors: CopyError[] = [];
+    let cancelled = false;
     let jobOk = plan.walkErrors.length === 0;
 
     for (const entry of plan.entries) {
-      if (signal?.aborted) return { copiedSources, errors, cancelled: true };
+      if (signal?.aborted) {
+        cancelled = true;
+        break;
+      }
       try {
         await copyEntry(
           entry,
@@ -347,9 +457,12 @@ export async function copyAll(
           },
         );
         if (entry.kind === "dir") dirEntries.push(entry);
+        if (entry.kind === "file")
+          await applyMode(entry, modeErrors, preserveSetid);
       } catch (err) {
         if (isAbortError(err)) {
-          return { copiedSources, errors, cancelled: true };
+          cancelled = true;
+          break;
         }
         jobOk = false;
         errors.push({ path: entry.absSrc, message: errorMessage(err) });
@@ -361,13 +474,26 @@ export async function copyAll(
 
     // Directory modes last, once every child has actually been written —
     // chmod'ing a restrictive source directory's copy up front would block
-    // populating it.
-    for (const dirEntry of dirEntries) {
-      await applyMode(dirEntry.absDest, dirEntry.mode);
+    // populating it. Children before parents, for the same reason.
+    for (const dirEntry of dirEntries.reverse()) {
+      await applyMode(dirEntry, modeErrors, preserveSetid);
+    }
+    // One warning per job: a filesystem without unix modes refuses them all.
+    const [firstModeError] = modeErrors;
+    if (firstModeError) {
+      const n = modeErrors.length;
+      errors.push({
+        path: firstModeError.path,
+        message: `copied, but could not set permissions on ${n} item${n === 1 ? "" : "s"}: ${firstModeError.message}`,
+      });
     }
 
-    if (jobOk) copiedSources.push(plan.job.src);
+    if (cancelled) return outcome(true);
+    if (jobOk) {
+      copiedSources.push(plan.job.src);
+      copiedEntries.set(plan.job.src, plan.entries);
+    }
   }
 
-  return { copiedSources, errors, cancelled: false };
+  return outcome(false);
 }

@@ -233,11 +233,7 @@ export type Frame = {
   statusY: number | null;
 };
 
-export function computeFrame(
-  width: number,
-  height: number,
-  view: "list" | "grid",
-): Frame {
+export function computeFrame(height: number, view: "list" | "grid"): Frame {
   const h = Math.max(height, 1);
   const header = view === "list" && h >= MIN_HEIGHT_FOR_HEADER;
 

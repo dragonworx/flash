@@ -14,7 +14,7 @@
 import type { GotoBookmark } from "../../fsapi/goto.ts";
 import { ATTR_BOLD, type Screen, type Style } from "../../term/screen.ts";
 import { colors } from "../../term/theme.ts";
-import { pad, truncate } from "../../term/width.ts";
+import { pad, stringWidth, truncate } from "../../term/width.ts";
 
 export type BookmarksOverlayState = {
   items: GotoBookmark[];
@@ -128,7 +128,7 @@ export function renderBookmarksOverlay(
 
   const nameColWidth = Math.min(
     NAME_COL_MAX,
-    Math.max(...state.items.map((b) => b.name.length), 0),
+    Math.max(...state.items.map((b) => stringWidth(b.name)), 0),
     Math.max(innerWidth - 3, 0),
   );
   const pathX = innerX + 2 + nameColWidth + 1;

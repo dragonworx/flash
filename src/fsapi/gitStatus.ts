@@ -25,6 +25,22 @@
 // other failure all collapse to `null`, same "no marker" outcome as "not a
 // repo" or "git missing" — the caller (state/store.ts) doesn't need to
 // distinguish them.
+//
+// Every repo here is untrusted: a listing runs this for any subdirectory
+// with a `.git`, including one just extracted from someone else's zip, and
+// git will happily execute commands named in that repo's own config. (Its
+// `safe.directory` check doesn't help; the user owns the extracted files.)
+// What `git status` could run, and what stops each:
+//
+//   - `core.fsmonitor`: overridden by `-c` (HARDENING_ARGS).
+//   - hooks: status only fires `post-index-change`, on writing a refreshed
+//     index, which `--no-optional-locks` prevents.
+//   - `remote.*.uploadpack`/`core.sshCommand`/credential helpers, by lazily
+//     fetching a missing object: GIT_NO_LAZY_FETCH, plus GIT_ALLOW_PROTOCOL
+//     for git versions that predate it (both in `gitEnv`).
+//   - `filter.*` drivers assigned by .gitattributes: their names are
+//     arbitrary, so they can't be overridden up front. `definesOwnFilter()`
+//     looks first, and a repo that defines any gets no marker.
 
 import { execFile } from "node:child_process";
 import { accessSync, constants as fsConstants } from "node:fs";
@@ -87,13 +103,81 @@ const STATUS_TIMEOUT_MS = 5000;
 // "unbounded."
 const MAX_STATUS_BUFFER = 8 * 1024 * 1024;
 
+const HARDENING_ARGS = [
+  "--no-optional-locks",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "color.status=false",
+];
+
+function gitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_ALLOW_PROTOCOL: "none",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_OPTIONAL_LOCKS: "0",
+  };
+}
+
+async function runGit(
+  dir: string,
+  args: string[],
+  signal: AbortSignal | undefined,
+): Promise<string> {
+  const { stdout } = await execFileAsync("git", [...HARDENING_ARGS, ...args], {
+    cwd: dir,
+    env: gitEnv(),
+    signal,
+    timeout: STATUS_TIMEOUT_MS,
+    maxBuffer: MAX_STATUS_BUFFER,
+  });
+  return stdout;
+}
+
+// `lfs.extension.*` is here because a globally installed git-lfs filter runs
+// those commands itself, and reads them from repo config as well.
+const FILTER_COMMAND_KEYS =
+  "^(filter|lfs\\.extension)\\..*\\.(clean|smudge|process)$";
+
+/**
+ * Does the repo's own config (as opposed to the user's global or system
+ * config, where git-lfs normally lives) define a filter command? Throws if
+ * git can't answer, which the caller treats like any other failure.
+ */
+async function definesOwnFilter(
+  dir: string,
+  signal: AbortSignal | undefined,
+): Promise<boolean> {
+  try {
+    const stdout = await runGit(
+      dir,
+      [
+        "config",
+        "--show-scope",
+        "--name-only",
+        "--get-regexp",
+        FILTER_COMMAND_KEYS,
+      ],
+      signal,
+    );
+    // One "<scope>\t<key>" per line; repo-local includes report as "local".
+    return /^(local|worktree)\t/m.test(stdout);
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 1) return false; // no matches
+    throw err;
+  }
+}
+
 /**
  * `git status` summary for a repo rooted at `dir`: how many paths are
  * changed (one `--porcelain=v1` line each — a rename is still one line,
  * `"R  old -> new"`, so a plain newline count is correct without needing
  * `-z`'s NUL-separated records) and whether that count is non-zero.
  * `--no-optional-locks` keeps this a read that never contends with (or
- * blocks on) a lock a concurrent real `git` command in the same repo holds;
+ * blocks on) a lock a concurrent real `git` command in the same repo holds
+ * (and never fires a hook, see the file header);
  * `--ignore-submodules=all` keeps one call from recursing into every
  * submodule's own status. `null` means "no marker" — see the file header
  * for the cases that collapse to it.
@@ -104,22 +188,11 @@ export async function gitStatusFor(
 ): Promise<GitStatus | null> {
   if (!hasGit()) return null;
   try {
-    const { stdout } = await execFileAsync(
-      "git",
-      [
-        "--no-optional-locks",
-        "-c",
-        "color.status=false",
-        "status",
-        "--porcelain=v1",
-        "--ignore-submodules=all",
-      ],
-      {
-        cwd: dir,
-        signal: opts.signal,
-        timeout: STATUS_TIMEOUT_MS,
-        maxBuffer: MAX_STATUS_BUFFER,
-      },
+    if (await definesOwnFilter(dir, opts.signal)) return null;
+    const stdout = await runGit(
+      dir,
+      ["status", "--porcelain=v1", "--ignore-submodules=all"],
+      opts.signal,
     );
     const changes = stdout.split("\n").filter((line) => line.length > 0).length;
     return { dirty: changes > 0, changes };

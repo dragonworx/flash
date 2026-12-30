@@ -8,24 +8,27 @@
 // selection in herdr or tmux.
 //
 // A lone ESC (0x1b) is ambiguous: it might be the Escape key on its own, or
-// the first byte of a multi-byte sequence still arriving. `caps.ts` already
-// enables focus reporting, and herdr enables bracketed paste for every pane
-// it spawns, so both `\x1b[I`/`\x1b[O` and `\x1b[200~`/`\x1b[201~` will show
-// up on stdin unannounced:
+// the first byte of a multi-byte sequence still arriving. `caps.ts` enables
+// focus reporting and bracketed paste, so both `\x1b[I`/`\x1b[O` and
+// `\x1b[200~`/`\x1b[201~` will show up on stdin:
 //   - `\x1b[I` / `\x1b[O` are parsed and dispatched through `onFocus`, never
 //     as an `I`/`O` keypress.
-//   - `\x1b[200~` / `\x1b[201~` (bracketed-paste markers — `caps.ts` also
-//     disables bracketed paste on entry, this is the defensive second
-//     layer) and any other CSI/SS3 sequence this parser does not recognize
-//     are silently discarded rather than surfaced as a phantom keypress —
-//     otherwise a paste into a future text prompt could inject a literal
-//     escape sequence into whatever the user is typing.
+//   - Everything between `\x1b[200~` and `\x1b[201~` becomes one `Key` with
+//     `paste` set, never individual keypresses — otherwise pasting `dy`
+//     would delete a file.
+//   - Any CSI/SS3 sequence this parser does not recognize is silently
+//     discarded rather than surfaced as a phantom keypress.
 //
 // A lone ESC with nothing following within ~50ms is the Escape key;
 // otherwise it begins a sequence. herdr's own binary references flushing a
 // lone escape after an input timeout, i.e. the host multiplexer already
 // delays escapes in flight — 50ms leaves room for that rather than racing
 // it (an earlier 25ms budget did not).
+//
+// A sequence that has begun but not finished gets a longer deadline
+// (INCOMPLETE_TIMEOUT_MS) and a bounded buffer. Alt+] sends exactly the
+// bytes that open an OSC, so without a deadline it would swallow every later
+// key, Ctrl+C and Escape included, waiting for a terminator.
 //
 // `ESC ]` (OSC) is the odd one out: unlike every CSI/SS3 sequence above,
 // this codebase also *sends* an OSC query it expects a reply to
@@ -36,6 +39,7 @@
 // one from the terminal, or garbage) is discarded the same as an
 // unrecognized CSI, never surfaced as a phantom keypress.
 
+import { StringDecoder } from "node:string_decoder";
 import { parseBackgroundReply } from "./bgColor.ts";
 
 export type Key = {
@@ -44,10 +48,17 @@ export type Key = {
   shift: boolean;
   alt: boolean;
   raw: string;
+  /**
+   * Set only for a bracketed paste (`name: "paste"`, `raw: ""`): the pasted
+   * text on one line, control characters and newlines already removed.
+   * Possibly empty. Check this before looking at `name`.
+   */
+  paste?: string;
 };
 
 type Event =
   | { kind: "key"; key: Key }
+  | { kind: "pasteStart" }
   | { kind: "focus"; focused: boolean }
   | { kind: "bgColor"; color: number };
 
@@ -60,6 +71,18 @@ type ParseOutcome = Consumed | typeof INCOMPLETE | typeof AMBIGUOUS_ESCAPE;
 
 const ESC = 0x1b;
 const ESCAPE_TIMEOUT_MS = 50;
+// Long enough for an OSC 11 reply trickling in over a slow link.
+const INCOMPLETE_TIMEOUT_MS = 1000;
+const MAX_PENDING = 4096;
+
+const PASTE_END = "\x1b[201~";
+const MAX_PASTE = 1024 * 1024;
+// Silence, not total duration, after which a paste with no end marker is
+// abandoned. Generous because the cost is lopsided: giving up during a mere
+// network stall would run the rest of the paste as keybindings.
+const PASTE_IDLE_TIMEOUT_MS = 10_000;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control bytes is the point
+const PASTE_STRIPPED = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/g;
 
 // ── plain (non-escape) bytes ──
 
@@ -183,8 +206,8 @@ const TILDE_NAMES: Record<number, string> = {
   21: "f10",
   23: "f11",
   24: "f12",
-  // 200/201 are bracketed-paste start/end markers — deliberately absent so
-  // they fall through to the discard case below.
+  // 200/201 are bracketed-paste markers: 200 is handled in `csiToEvent`, and
+  // a stray 201 falls through to the discard case there.
 };
 
 const SS3_NAMES: Record<string, string> = {
@@ -210,8 +233,10 @@ function csiToEvent(params: string, final: string, raw: string): Consumed {
 
   if (final === "~") {
     const code = tokens[0];
+    if (code === 200)
+      return { length: raw.length, event: { kind: "pasteStart" } };
     const name = code !== undefined ? TILDE_NAMES[code] : undefined;
-    if (!name) return { length: raw.length, event: null }; // e.g. bracketed paste 200~/201~
+    if (!name) return { length: raw.length, event: null }; // e.g. a stray 201~
     return modKey(raw, name, tokens[1]);
   }
 
@@ -223,10 +248,34 @@ function csiToEvent(params: string, final: string, raw: string): Consumed {
   return { length: raw.length, event: null };
 }
 
+/** ESC plus one character: the terminal convention for Alt+<key>. */
+function altKey(buf: string): {
+  length: number;
+  event: { kind: "key"; key: Key } | null;
+} {
+  const inner = consumePlain(buf.slice(1));
+  const raw = buf.slice(0, 1 + inner.length);
+  if (inner.event?.kind !== "key") return { length: raw.length, event: null };
+  return {
+    length: raw.length,
+    event: { kind: "key", key: { ...inner.event.key, alt: true, raw } },
+  };
+}
+
+/**
+ * A new ESC at `i` cuts short the sequence before it. Without this, Alt+[
+ * followed quickly by a paste would eat the paste's start marker and let its
+ * contents through as keypresses.
+ */
+function interrupted(buf: string, i: number): Consumed {
+  return i === 2 ? altKey(buf) : { length: i, event: null };
+}
+
 function consumeCSI(buf: string): ParseOutcome {
   // buf[0] = ESC, buf[1] = "["
   for (let i = 2; i < buf.length; i++) {
     const code = buf.charCodeAt(i);
+    if (code === ESC) return interrupted(buf, i);
     if (code >= 0x40 && code <= 0x7e) {
       const params = buf.slice(2, i);
       const final = buf[i] ?? "";
@@ -248,8 +297,11 @@ function consumeOSC(buf: string): ParseOutcome {
   for (let i = 2; i < buf.length; i++) {
     const code = buf.charCodeAt(i);
     if (code === 0x07) return oscToEvent(buf.slice(0, i + 1));
-    if (code === ESC && buf[i + 1] === "\\")
-      return oscToEvent(buf.slice(0, i + 2));
+    if (code === ESC) {
+      if (i + 1 === buf.length) return INCOMPLETE; // maybe half of an ST
+      if (buf[i + 1] === "\\") return oscToEvent(buf.slice(0, i + 2));
+      return interrupted(buf, i);
+    }
   }
   return INCOMPLETE;
 }
@@ -264,6 +316,7 @@ function oscToEvent(raw: string): Consumed {
 function consumeSS3(buf: string): ParseOutcome {
   // buf[0] = ESC, buf[1] = "O"
   if (buf.length < 3) return INCOMPLETE;
+  if (buf.charCodeAt(2) === ESC) return interrupted(buf, 2);
   const final = buf[2] ?? "";
   const raw = buf.slice(0, 3);
   const name = SS3_NAMES[final];
@@ -286,25 +339,26 @@ function consumeOne(buf: string): ParseOutcome {
   if (c1 === "[") return consumeCSI(buf);
   if (c1 === "O") return consumeSS3(buf);
   if (c1 === "]") return consumeOSC(buf);
+  // Escape pressed twice, or Escape then the start of another sequence.
+  if (c1 === "\x1b") return namedKey("escape", "\x1b");
+  return altKey(buf);
+}
 
-  // ESC followed by anything else: the common terminal convention for
-  // Alt+<key>.
-  const inner = consumePlain(buf.slice(1));
-  const raw = buf.slice(0, 1 + inner.length);
-  if (inner.event && inner.event.kind === "key") {
-    return {
-      length: raw.length,
-      event: { kind: "key", key: { ...inner.event.key, alt: true, raw } },
-    };
-  }
-  return { length: raw.length, event: null };
+function namedKey(name: string, raw: string): Consumed {
+  return keyResult(raw, { name, ctrl: false, shift: false, alt: false, raw });
 }
 
 // ── Input ──
 
 export class Input {
   private buffer = "";
+  // Holds back a multibyte character split across two chunks.
+  private readonly decoder = new StringDecoder("utf8");
   private escTimer: ReturnType<typeof setTimeout> | null = null;
+  private incompleteTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Text collected so far while inside a bracketed paste, else null. */
+  private paste: string | null = null;
+  private pasteTimer: ReturnType<typeof setTimeout> | null = null;
   private keyHandlers: Array<(key: Key) => void> = [];
   private focusHandlers: Array<(focused: boolean) => void> = [];
   private bgColorHandlers: Array<(color: number) => void> = [];
@@ -338,29 +392,117 @@ export class Input {
     if (!this.listening) return;
     this.listening = false;
     this.stdin.off("data", this.handleData);
-    if (this.escTimer !== null) {
-      clearTimeout(this.escTimer);
-      this.escTimer = null;
-    }
+    this.clearEscapeTimer();
+    this.clearIncompleteTimer();
+    this.clearPasteTimer();
   }
 
   /** Feed raw bytes directly — used by `start()` on real stdin and by tests. */
   feed(chunk: Buffer | string): void {
-    this.buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    this.buffer +=
+      typeof chunk === "string" ? chunk : this.decoder.write(chunk);
     this.drain();
   }
 
   private drain(): void {
     while (this.buffer.length > 0) {
+      if (this.paste !== null) {
+        if (!this.collectPaste()) return;
+        continue;
+      }
       const result = consumeOne(this.buffer);
-      if (result === INCOMPLETE) return; // wait for more bytes, no timer
+      if (result === INCOMPLETE) {
+        this.clearEscapeTimer(); // it wasn't a lone Escape after all
+        this.armIncompleteTimer();
+        // Keep the introducer, so the rest of an oversized sequence is still
+        // recognized as part of it, and the last character, which may be the
+        // ESC of a terminator split across chunks.
+        if (this.buffer.length > MAX_PENDING)
+          this.buffer = this.buffer.slice(0, 2) + this.buffer.slice(-1);
+        return;
+      }
       if (result === AMBIGUOUS_ESCAPE) {
         this.armEscapeTimer();
         return;
       }
       this.clearEscapeTimer();
+      this.clearIncompleteTimer();
       this.buffer = this.buffer.slice(result.length);
-      if (result.event) this.dispatch(result.event);
+      const { event } = result;
+      if (event === null) continue;
+      if (event.kind === "pasteStart") {
+        this.paste = "";
+        this.armPasteTimer();
+      } else this.dispatch(event);
+    }
+  }
+
+  /** Move buffered text into the paste. True once the end marker is seen. */
+  private collectPaste(): boolean {
+    const end = this.buffer.indexOf(PASTE_END);
+    // With no end marker yet, hold back a tail that could be the start of one.
+    const take =
+      end >= 0 ? end : Math.max(0, this.buffer.length - PASTE_END.length + 1);
+    const text = this.paste ?? "";
+    const pasted =
+      text + this.buffer.slice(0, Math.min(take, MAX_PASTE - text.length));
+    if (end < 0) {
+      this.paste = pasted;
+      this.buffer = this.buffer.slice(take);
+      this.armPasteTimer();
+      return false;
+    }
+    this.paste = null;
+    this.clearPasteTimer();
+    this.buffer = this.buffer.slice(end + PASTE_END.length);
+    this.dispatch({
+      kind: "key",
+      key: {
+        name: "paste",
+        ctrl: false,
+        shift: false,
+        alt: false,
+        raw: "",
+        paste: pasted.replace(PASTE_STRIPPED, ""),
+      },
+    });
+    return true;
+  }
+
+  private armPasteTimer(): void {
+    this.clearPasteTimer();
+    this.pasteTimer = setTimeout(() => {
+      this.pasteTimer = null;
+      this.paste = null;
+      this.buffer = "";
+    }, PASTE_IDLE_TIMEOUT_MS);
+  }
+
+  private clearPasteTimer(): void {
+    if (this.pasteTimer !== null) {
+      clearTimeout(this.pasteTimer);
+      this.pasteTimer = null;
+    }
+  }
+
+  // Not re-armed as more bytes arrive: it is a deadline for the whole
+  // sequence, so typing can't keep a sequence that will never end alive.
+  private armIncompleteTimer(): void {
+    if (this.incompleteTimer !== null) return;
+    this.incompleteTimer = setTimeout(() => {
+      this.incompleteTimer = null;
+      const pending = this.buffer;
+      this.buffer = "";
+      // Just ESC and one character is the Alt chord it looks like.
+      const event = pending.length === 2 ? altKey(pending).event : null;
+      if (event) this.dispatch(event);
+    }, INCOMPLETE_TIMEOUT_MS);
+  }
+
+  private clearIncompleteTimer(): void {
+    if (this.incompleteTimer !== null) {
+      clearTimeout(this.incompleteTimer);
+      this.incompleteTimer = null;
     }
   }
 
@@ -392,7 +534,7 @@ export class Input {
     }
   }
 
-  private dispatch(event: Event): void {
+  private dispatch(event: Exclude<Event, { kind: "pasteStart" }>): void {
     if (event.kind === "key") {
       for (const cb of this.keyHandlers) cb(event.key);
     } else if (event.kind === "focus") {

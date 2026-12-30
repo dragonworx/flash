@@ -12,23 +12,18 @@
 // time this file sees a job, `ops/queue.ts`'s `runCutJob` has already run
 // every source through `uniqueName()` (`ops/conflict.ts`) against a
 // `readdir` of the destination, exactly as it does for the copy path in
-// `runPasteJob`. This file does not re-derive or re-check that; it trusts
-// its caller the same way `ops/copy.ts` trusts `destName` to already be
-// conflict-free. (One accepted, undefended gap: `uniqueName` is resolved
-// from a single `readdir` snapshot taken before any job runs, so a name
-// that lands *after* that snapshot but before this file's `rename` call
-// could still collide. `ops/copy.ts` has `COPYFILE_EXCL` as a hard backstop
-// against exactly this race; `fs.promises.rename` has no exclusive-rename
-// equivalent Node exposes, so there is no analogous backstop here. This is
-// a narrow TOCTOU window, not a design accepted casually — see the plan's
-// Phase 5b section, which mandates resolving conflicts *before* calling
-// `rename` and says nothing about closing this specific race.)
+// `runPasteJob`. As a backstop, `moveAll` also `lstat`s the destination
+// immediately before `rename` and refuses anything but ENOENT. That catches
+// a name that landed after the `readdir` snapshot, and one that
+// `uniqueName`'s case-sensitive compare missed on a case-insensitive
+// filesystem (`README` vs `readme`). A tiny TOCTOU window remains between
+// the `lstat` and the `rename`: Node exposes no exclusive rename.
 //
 // ── Hazard 2: delete-after-copy must be structural, not a comment ──
 //
 // On `EXDEV` (confirmed as errno -18 when crossing filesystems on this
 // machine), `moveAll` falls back to `copyAll` (the same engine
-// `ops/copy.ts` uses for paste) followed by `remove()` (`ops/index.ts`).
+// `ops/copy.ts` uses for paste) followed by `removeCopied()` below.
 // The source is deleted ONLY when `copyAll`'s returned `copiedSources`
 // includes it — never based on a separately-tracked "did it work?" flag.
 // `copyAll` already guarantees a job lands in `copiedSources` only when its
@@ -37,11 +32,20 @@
 // `copiedSources` that simply omits the affected source, and this file
 // deletes nothing for it. That is what makes "a mid-copy failure during a
 // cut deletes zero sources" true by construction rather than by discipline.
+//
+// The deletion itself walks `copyAll`'s `copiedEntries`, never the live
+// tree: a file created in the source while the copy ran was not copied, so
+// it must not be deleted. Directories go through a non-recursive `rmdir`,
+// which refuses (ENOTEMPTY) if anything like that is left inside.
 
-import { rename as fsRename } from "node:fs/promises";
-import { join } from "node:path";
-import { type CopyError, type CopyProgress, copyAll } from "./copy.ts";
-import { remove } from "./index.ts";
+import { rename as fsRename, lstat, rmdir, unlink } from "node:fs/promises";
+import { join, sep } from "node:path";
+import {
+  type CopiedEntry,
+  type CopyError,
+  type CopyProgress,
+  copyAll,
+} from "./copy.ts";
 
 export type MoveJob = {
   /** Absolute path to the file/dir/symlink being moved. */
@@ -83,16 +87,69 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function isExdev(err: unknown): boolean {
-  return (
-    err instanceof Error && (err as NodeJS.ErrnoException).code === "EXDEV"
-  );
+function hasCode(err: unknown, ...codes: string[]): boolean {
+  const code = err instanceof Error && (err as NodeJS.ErrnoException).code;
+  return typeof code === "string" && codes.includes(code);
+}
+
+const CHANGED_MESSAGE =
+  "copied but could not remove source (changed during move)";
+
+/**
+ * Delete exactly `entries`, children before parents. A file or symlink that
+ * no longer matches what was planned is kept and reported, as is a directory
+ * holding something that was never copied. Returns one error per thing kept;
+ * ancestors that are non-empty only because of it are not reported again.
+ */
+async function removeCopied(entries: CopiedEntry[]): Promise<CopyError[]> {
+  const errors: CopyError[] = [];
+  for (const entry of entries.toReversed()) {
+    const path = entry.absSrc;
+    try {
+      if (entry.kind === "dir") {
+        await rmdir(path);
+        continue;
+      }
+      const st = await lstat(path);
+      const unchanged =
+        st.mtimeMs === entry.mtimeMs &&
+        (entry.kind === "file"
+          ? st.isFile() && st.size === entry.size
+          : st.isSymbolicLink());
+      if (unchanged) await unlink(path);
+      else errors.push({ path, message: CHANGED_MESSAGE });
+    } catch (err) {
+      if (hasCode(err, "ENOENT")) continue; // already gone
+      if (hasCode(err, "ENOTEMPTY", "EEXIST")) {
+        if (!errors.some((e) => e.path.startsWith(path + sep))) {
+          errors.push({ path, message: CHANGED_MESSAGE });
+        }
+        continue;
+      }
+      errors.push({
+        path,
+        message: `copied but failed to remove source: ${errorMessage(err)}`,
+      });
+    }
+  }
+  return errors;
+}
+
+/** Throws unless nothing at all (not even a dangling symlink) is at `path`. */
+async function assertVacant(path: string): Promise<void> {
+  try {
+    await lstat(path);
+  } catch (err) {
+    if (hasCode(err, "ENOENT")) return;
+    throw err;
+  }
+  throw new Error(`destination already exists: ${path}`);
 }
 
 /**
  * Move every `job` into `opts.destDir`. Each job is tried as a same-device
  * `rename` first (instant, no progress needed); only on `EXDEV` does it fall
- * back to `copyAll` + `remove()` for that one job. Every job is independent,
+ * back to `copyAll` + `removeCopied()` for that one job. Every job is independent,
  * same as `copyAll`'s batch: one job's `EXDEV`/copy/delete failure does not
  * stop the rest of the batch from being attempted, matching the plan's "one
  * bad target doesn't block the rest of a multi-select paste."
@@ -113,6 +170,7 @@ export async function moveAll(
     const destPath = join(destDir, job.destName);
 
     try {
+      await assertVacant(destPath);
       await renameFn(job.src, destPath);
       movedSources.push(job.src);
       done++;
@@ -125,7 +183,7 @@ export async function moveAll(
       });
       continue;
     } catch (err) {
-      if (!isExdev(err)) {
+      if (!hasCode(err, "EXDEV")) {
         errors.push({ path: job.src, message: errorMessage(err) });
         done++;
         continue;
@@ -140,6 +198,7 @@ export async function moveAll(
         destDir,
         signal,
         onProgress,
+        preserveSetid: true,
         streamThresholdBytes: opts.streamThresholdBytes,
         streamChunkBytes: opts.streamChunkBytes,
       },
@@ -150,23 +209,17 @@ export async function moveAll(
       return { movedSources, errors, cancelled: true };
     }
 
-    if (copyOutcome.copiedSources.includes(job.src)) {
+    const copied = copyOutcome.copiedEntries.get(job.src);
+    if (copied && copyOutcome.copiedSources.includes(job.src)) {
       // Verified copied in full — now, and only now, remove the source.
-      // Deliberately does not pass `signal` through to `remove()`: once the
-      // copy is verified, deleting the original is the safe direction to
-      // finish in (a cancel landing here would otherwise risk a half-
-      // deleted source with a duplicate already sitting at the
-      // destination, which is a worse state than "briefly uninterruptible
-      // while removing one already-copied tree").
-      try {
-        await remove(job.src);
-        movedSources.push(job.src);
-      } catch (err) {
-        errors.push({
-          path: job.src,
-          message: `copied but failed to remove source: ${errorMessage(err)}`,
-        });
-      }
+      // Deliberately not cancellable: once the copy is verified, deleting
+      // the original is the safe direction to finish in (a cancel landing
+      // here would otherwise risk a half-deleted source with a duplicate
+      // already sitting at the destination, which is a worse state than
+      // "briefly uninterruptible while removing one already-copied tree").
+      const removeErrors = await removeCopied(copied);
+      if (removeErrors.length === 0) movedSources.push(job.src);
+      errors.push(...removeErrors);
     }
     done++;
   }

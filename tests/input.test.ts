@@ -137,13 +137,19 @@ describe("Input: OSC background-color replies", () => {
 });
 
 describe("Input: bracketed paste", () => {
-  it("discards the paste markers instead of emitting a phantom key", () => {
+  it("emits one paste key instead of a keypress per character", () => {
     const { input, keys } = collect();
     input.feed("\x1b[200~hi\x1b[201~");
-    // No key carries the marker bytes; the plain text between the markers
-    // still arrives as ordinary keypresses in this phase.
-    expect(keys.every((k) => !k.raw.includes("\x1b"))).toBe(true);
-    expect(keys.map((k) => k.name)).toEqual(["h", "i"]);
+    expect(keys).toEqual([
+      {
+        name: "paste",
+        ctrl: false,
+        shift: false,
+        alt: false,
+        raw: "",
+        paste: "hi",
+      },
+    ]);
   });
 });
 

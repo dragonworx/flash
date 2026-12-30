@@ -33,7 +33,7 @@
 // `paste()` is deliberately the only place `fsapi/ops/queue.ts` is called
 // from — same shape as `load()`/`enter()`/`up()` above: an async Store
 // method that awaits the fs work itself and calls `notify()` when state
-// changes, rather than main.ts reaching into fsapi directly. `pasteAbort`
+// changes, rather than main.ts reaching into fsapi directly. `jobAbort`
 // is bookkeeping in the same spirit as `rangeAnchor`: not part of
 // `AppState`, because the renderer only ever needs the plain progress
 // numbers on `state.overlay`, never the controller that produced them.
@@ -46,7 +46,7 @@
 //
 // Phase 5b (cut/move) reuses every bit of that machinery: `paste()` now
 // branches on `clipboard.mode` and, for a cut, calls `runCut()` instead of
-// `runCopy()`. Both go through the same `pasteAbort`/progress-overlay
+// `runCopy()`. Both go through the same `runJob()` progress-overlay
 // bookkeeping, so Esc cancels a cut exactly like it cancels a copy. The one
 // real difference: a successful cut clears not just the clipboard but also
 // any marks pointing at the sources that actually moved — a cut source no
@@ -83,10 +83,10 @@
 // included) — the same guard `paste()` already has for a second paste — so
 // a stray keypress during an in-flight operation can't stack overlays.
 
-import { lstatSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { rename as fsRename, lstat, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import {
   type ArchiveTree,
   archiveChildInner,
@@ -106,10 +106,8 @@ import { chmodPreserving } from "../fsapi/ops/chmod.ts";
 import { uniqueName } from "../fsapi/ops/conflict.ts";
 import { countTree, dirSize, mkdir } from "../fsapi/ops/index.ts";
 import type {
-  CreateArchiveOutcome,
   CutOutcome,
   DeleteOutcome,
-  ExtractArchiveOutcome,
   PasteOutcome,
 } from "../fsapi/ops/queue.ts";
 import {
@@ -312,10 +310,26 @@ const DELETE_COUNT_CAP = 1000;
 // a handful of workers pulling from a shared queue instead.
 const DIR_SIZE_CONCURRENCY = 4;
 
-// Same reasoning as DIR_SIZE_CONCURRENCY, for `scheduleGitStatusScan` — a
+// Same reasoning as DIR_SIZE_CONCURRENCY, for `runGitStatusBatch` — a
 // listing full of git repos shouldn't fire a `git status` subprocess per
 // row all at once either.
 const GIT_STATUS_CONCURRENCY = 4;
+
+// A repo being written to fires the watcher constantly; recomputing its
+// status each time would keep a `git status` running back to back.
+const GIT_RESCAN_INTERVAL_MS = 3000;
+
+// A copy reports progress per file and per chunk, far faster than anyone can
+// read it, and every notify is a full repaint.
+const PROGRESS_NOTIFY_MS = 40;
+
+type JobProgress = {
+  done: number;
+  total: number;
+  currentPath: string;
+  bytesDone?: number;
+  bytesTotal?: number;
+};
 
 // ── Store ──
 
@@ -331,27 +345,12 @@ export class Store {
   // whatever fell out of range without touching marks Tab put there.
   private rangeAnchor: number | null = null;
   private rangeLastBounds: [number, number] | null = null;
-  // The in-flight paste's AbortController, if any (Phase 5a). `cancelPaste`
-  // aborts it; `paste` clears it in a `finally` so a signal from a
-  // superseded call can never be mistaken for the current one — see the
-  // `pasteAbort !== abort` check in `paste()`'s onProgress callback.
-  private pasteAbort: AbortController | null = null;
-  // Same shape as `pasteAbort`, for Phase 7's delete job — a separate field
-  // (not a reuse of `pasteAbort`) because the two operations are
-  // conceptually distinct even though `ops/queue.ts`'s `jobInFlight` flag
-  // already guarantees only one of them ever runs at a time. `closeOverlay`
-  // (main.ts) aborts whichever of the two is actually set.
-  private deleteAbort: AbortController | null = null;
-  // Same shape again, for Phase 8's `z`/`u` archive jobs — a third, separate
-  // field for the same reason `deleteAbort` isn't a reuse of `pasteAbort`
-  // above: conceptually distinct operations, sharing only `ops/queue.ts`'s
-  // `jobInFlight` guarantee that at most one of the three is ever set.
-  private archiveAbort: AbortController | null = null;
-  // Same shape again, for `startPreview()` (Enter on a text file) — a
-  // fourth, separate field for the same reason `deleteAbort`/`archiveAbort`
-  // aren't reuses of `pasteAbort`: a conceptually distinct operation,
-  // sharing only the guarantee that a stray keypress can't stack overlays
-  // (`startPreview` refuses outright while any overlay is already open).
+  // The running job's AbortController, if any: paste, cut, delete, zip or
+  // extract. One field for all of them because only one can run at a time.
+  // Owned by `runJob()`.
+  private jobAbort: AbortController | null = null;
+  // Same idea for `startPreview()` (Enter on a text file), which is not a
+  // job: it never touches `ops/queue.ts`.
   private previewAbort: AbortController | null = null;
   // The parsed member list for `state.archive?.zipPath` (Phase 8), loaded
   // once by `openArchive()` and reused for every navigation inside it —
@@ -373,20 +372,37 @@ export class Store {
   // paths from `state.entries`) — just reads as "not computed yet", same
   // as before this cache existed.
   private dirSizeCache = new Map<string, number>();
-  // Cancels every worker of the in-flight batch at once — one shared
-  // controller per `scheduleDirSizeScan()` call, since a fresh navigation
-  // or rescan makes the previous batch's queue stale.
-  private dirSizeBatchAbort: AbortController | null = null;
+  // The directory's own mtime when its cached size was measured. A listed
+  // directory whose mtime has moved on gets measured again.
+  private dirSizeMtimes = new Map<string, number>();
+  // Every directory in the current listing, with its mtime from that scan.
+  private dirSizeWanted = new Map<string, number>();
+  private dirSizeQueue: string[] = [];
+  private dirSizeWalks = new Map<string, AbortController>();
   // Same shape as `dirSizeCache`, for the git-repo marker (`fsapi/gitStatus.ts`)
   // ui/listView.ts and ui/gridView.ts draw after a directory's name. `null`
   // is a cached result too — "checked, not a repo (or git is missing)" —
   // distinct from a path simply not being a key yet ("not checked"), which
-  // is what lets `scheduleGitStatusScan` skip re-probing a plain, non-repo
+  // is what lets `restartGitStatusScan` skip re-probing a plain, non-repo
   // subdirectory every time its parent is rescanned.
   private gitStatusCache = new Map<string, GitStatus | null>();
-  // Same shape as `dirSizeBatchAbort`, one shared controller per
-  // `scheduleGitStatusScan()` call.
+  // Bumped on every change to `gitStatusCache`, which is mutated in place.
+  private gitStatusRev = 0;
+  // Set while a batch of status checks is running.
   private gitStatusBatchAbort: AbortController | null = null;
+  private gitRescanTimer: ReturnType<typeof setTimeout> | null = null;
+  private gitRescanWanted = false;
+  private lastGitRescanAt = Number.NEGATIVE_INFINITY;
+  // Scan ordering: every scan takes the next `scanSeq` when it starts. Only
+  // the newest navigation (`latestNav`) may land, and a refresh may land
+  // only if nothing that started after it already has (`appliedScan`).
+  private scanSeq = 0;
+  private latestNav = 0;
+  private appliedScan = 0;
+  // One-slot memo for `visibleEntries()`: everything it reads, compared by
+  // reference. That works because each of those is always replaced, never
+  // mutated in place; keep it that way.
+  private visibleMemo: { key: unknown[]; list: readonly Entry[] } | null = null;
   // goto's bookmarks (`fsapi/goto.ts`), reloaded fresh off disk by
   // `load()` (every real navigation) and `startBookmarks()` — not part of
   // `AppState`, same reasoning as `dirSizeCache` above: the renderer only
@@ -474,8 +490,29 @@ export class Store {
    * renders through the same formatters as everything else; inside one it's
    * `parentEntry()`'s archive branch (see below). Either way it is never
    * affected by hidden-filtering or sorting.
+   *
+   * Memoised: callers get the same array until an input changes, so it is
+   * cheap to call repeatedly and doubles as a cache key.
    */
-  visibleEntries(): Entry[] {
+  visibleEntries(): readonly Entry[] {
+    const st = this.state;
+    const key = [
+      st.entries,
+      st.cwd,
+      st.sort,
+      st.showHidden,
+      st.filter?.query,
+      st.archive,
+      this.archiveTree,
+    ];
+    const memo = this.visibleMemo;
+    if (memo?.key.every((v, i) => v === key[i])) return memo.list;
+    const list = this.computeVisibleEntries();
+    this.visibleMemo = { key, list };
+    return list;
+  }
+
+  private computeVisibleEntries(): Entry[] {
     const raw = this.rawEntries();
     const hidden = this.state.showHidden
       ? raw
@@ -505,6 +542,10 @@ export class Store {
 
   /** Count of real entries only (never counts the synthetic ".." row). */
   itemCount(): number {
+    if (!this.state.filter?.query) {
+      const list = this.visibleEntries();
+      return list[0]?.name === ".." ? list.length - 1 : list.length;
+    }
     const raw = this.rawEntries();
     return this.state.showHidden
       ? raw.length
@@ -562,14 +603,26 @@ export class Store {
 
   // ── loading ──
 
+  private beginNavigation(): number {
+    this.latestNav = ++this.scanSeq;
+    return this.latestNav;
+  }
+
   /**
    * Scan `dir` and replace state with the result — a navigation, so the
    * cursor always resets to the top (the synthetic ".." row when present,
    * else the first real entry) rather than trying to remember where it was.
+   * Always lands on the real filesystem, so it also leaves any open archive.
+   * Dropped if a newer navigation started while it was scanning.
    */
   async load(dir: string): Promise<void> {
+    const seq = this.beginNavigation();
     const result = await scan(dir);
+    if (seq !== this.latestNav) return;
+    this.appliedScan = seq;
     this.state.cwd = dir;
+    this.state.archive = null;
+    this.archiveTree = null;
     if (result.ok) {
       this.state.entries = result.entries;
       this.state.scanError = null;
@@ -584,7 +637,7 @@ export class Store {
     this.resetCursorToTop();
     this.refreshGotoBookmarks();
     this.scheduleDirSizeScan();
-    this.scheduleGitStatusScan();
+    this.restartGitStatusScan();
     this.notify();
   }
 
@@ -605,14 +658,19 @@ export class Store {
    * survive it untouched. When marks actually get dropped, a status message
    * says so, so the user's next paste/cut doesn't silently act on fewer
    * items than they think are selected.
+   *
+   * The scan is dropped if by the time it resolves the user has navigated
+   * away, or a newer scan has already been applied.
    */
   async refresh(dir: string): Promise<void> {
-    const prevList = this.visibleEntries();
-    const prevCursorEntry = prevList[this.state.cursor];
-    const prevCursor = this.state.cursor;
-
+    const seq = ++this.scanSeq;
     const result = await scan(dir);
-    this.state.cwd = dir;
+    if (dir !== this.state.cwd || seq < this.appliedScan) return;
+    this.appliedScan = seq;
+
+    // Read after the scan: the cursor may have moved while it ran.
+    const prevCursor = this.state.cursor;
+    const prevCursorEntry = this.visibleEntries()[prevCursor];
     if (result.ok) {
       this.state.entries = result.entries;
       this.state.scanError = null;
@@ -646,22 +704,20 @@ export class Store {
         `${dropped} mark${dropped === 1 ? "" : "s"} dropped — file${dropped === 1 ? "" : "s"} no longer here`,
       );
     }
-    // A rescan can mean a listed directory's own contents changed even
-    // though its path didn't — drop cached totals for entries directly
-    // inside `dir` so they're recomputed; cached totals for directories
-    // elsewhere in the tree are untouched and stay valid.
     for (const p of [...this.dirSizeCache.keys()]) {
-      if (dirname(p) === dir) this.dirSizeCache.delete(p);
+      if (dirname(p) === dir && !newPaths.has(p)) this.forgetDirSize(p);
     }
+    // Something in `dir` changed, so every directory above it is stale too,
+    // though none of their mtimes will say so.
+    this.forgetDirSizesFrom(dir);
     this.scheduleDirSizeScan();
-    // Same reasoning as the dirSizeCache drop above, for a listed
-    // directory's git status — a rescan of `dir` (typically the watcher
-    // firing because something inside it changed) can easily mean one of
-    // its git-repo subdirectories just became dirty or clean.
     for (const p of [...this.gitStatusCache.keys()]) {
-      if (dirname(p) === dir) this.gitStatusCache.delete(p);
+      if (dirname(p) === dir && !newPaths.has(p)) {
+        this.gitStatusCache.delete(p);
+        this.gitStatusRev++;
+      }
     }
-    this.scheduleGitStatusScan();
+    this.requestGitRescan();
     this.notify();
   }
 
@@ -833,9 +889,11 @@ export class Store {
    * directory the zip file lives in.
    */
   private async openArchive(zipPath: string): Promise<void> {
+    const seq = this.beginNavigation();
     let tree: ArchiveTree;
     try {
       tree = await loadArchiveTree(zipPath);
+      if (seq !== this.latestNav) return;
     } catch (err) {
       this.setMessage(`could not open archive: ${errorMessage(err)}`, "error");
       return;
@@ -923,8 +981,7 @@ export class Store {
    * true` — the subprocess is real I/O, not instant — and this method
    * fills in `lines`/`error` once it resolves.
    *
-   * Cancellation follows the exact `pasteAbort` pattern (see that field's
-   * comment): `previewAbort !== abort` after the await means a newer call —
+   * Cancellation: `previewAbort !== abort` after the await means a newer call —
    * or `cancelPreview()` — superseded this one, so its result must never
    * overwrite whatever's on screen now.
    */
@@ -1058,6 +1115,26 @@ export class Store {
     this.setFilterQuery(this.state.filter.query + ch);
   }
 
+  /**
+   * A bracketed paste (already stripped of control characters by
+   * term/input.ts): text for an open prompt or the active filter, and
+   * nothing at all anywhere else.
+   */
+  pasteText(text: string): void {
+    if (this.state.overlay?.kind === "prompt") {
+      this.updatePromptField((f) => {
+        const g = graphemes(f.value);
+        const before = g.slice(0, f.cursor).join("") + text;
+        return {
+          value: before + g.slice(f.cursor).join(""),
+          cursor: graphemes(before).length,
+        };
+      });
+    } else if (!this.state.overlay && this.state.filter) {
+      this.setFilterQuery(this.state.filter.query + text);
+    }
+  }
+
   /** Remove the last character of the query; a no-op once it's already empty. */
   filterBackspace(): void {
     if (!this.state.filter || this.state.filter.query.length === 0) return;
@@ -1103,9 +1180,12 @@ export class Store {
   /**
    * Toggle the mark on the entry under the cursor, then advance the cursor
    * by `MARK_ADVANCE` — the convention that lets a run of files get marked
-   * with repeated taps of `Tab`. The synthetic ".." row is never markable.
+   * with repeated taps of `Tab`. The synthetic ".." row is never markable,
+   * and neither is anything inside an archive: those paths don't exist on
+   * disk, and marks outlive the archive they were made in.
    */
   toggleMarkAtCursor(): void {
+    if (this.refuseInsideArchive()) return;
     const list = this.visibleEntries();
     const entry = list[this.state.cursor];
     if (!entry || entry.name === "..") return;
@@ -1125,6 +1205,10 @@ export class Store {
    * outside any extend range is left untouched.
    */
   extendSelection(direction: "up" | "down"): void {
+    if (this.state.archive) {
+      this.moveCursor(direction === "up" ? -1 : 1);
+      return;
+    }
     const list = this.visibleEntries();
     if (list.length === 0) return;
     if (this.rangeAnchor === null) this.rangeAnchor = this.state.cursor;
@@ -1157,6 +1241,7 @@ export class Store {
 
   /** Mark every real entry in view (never the synthetic ".." row). */
   markAll(): void {
+    if (this.refuseInsideArchive()) return;
     const list = this.visibleEntries();
     for (const e of list) {
       if (e.name !== "..") this.state.marked.add(e.path);
@@ -1268,8 +1353,8 @@ export class Store {
    * clipboard: the marked set's — or, when nothing is marked, the cursor
    * entry's — full paths, same fallback as `stageClipboard`. Paths inside
    * the user's home directory are shortened to a `~/` prefix (and home
-   * itself to `~`) — see `shortenHomePath` below. Joined one per
-   * line, or space-separated for `separator: "space"`. Returns `null` when
+   * itself to `~`) and shell-quoted when they need it — see `shellPath`
+   * below. Joined one per line, or space-separated for `separator: "space"`. Returns `null` when
    * there is nothing to copy (and, like `stageClipboard`, refuses inside an
    * archive — an entry's `path` there is zip-internal, not something a user
    * could meaningfully paste into a shell). The actual OSC 52 write happens
@@ -1287,7 +1372,7 @@ export class Store {
     const label = paths.length === 1 ? "1 path" : `${paths.length} paths`;
     const mode = separator === "space" ? "space-separated" : "one per line";
     this.setMessage(`${label} copied to the system clipboard (${mode})`);
-    return paths.map(shortenHomePath).join(separator === "space" ? " " : "\n");
+    return paths.map(shellPath).join(separator === "space" ? " " : "\n");
   }
 
   /** A directory (or a symlink to one) — the entries `dirSizeCache` prices. */
@@ -1307,16 +1392,23 @@ export class Store {
    * resolves.
    */
   selectedSize(): number {
-    const paths = new Set(this.clipboardCandidatePaths());
-    if (paths.size === 0) return 0;
+    const marked = this.state.marked;
+    if (marked.size === 0) {
+      const entry = this.visibleEntries()[this.state.cursor];
+      return entry && entry.name !== ".." ? this.entrySize(entry) : 0;
+    }
     let total = 0;
     for (const entry of this.visibleEntries()) {
-      if (!paths.has(entry.path) || entry.error) continue;
-      total += this.isSizableDir(entry)
-        ? (this.dirSizeCache.get(entry.path) ?? 0)
-        : entry.size;
+      if (marked.has(entry.path)) total += this.entrySize(entry);
     }
     return total;
+  }
+
+  private entrySize(entry: Entry): number {
+    if (entry.error) return 0;
+    return this.isSizableDir(entry)
+      ? (this.dirSizeCache.get(entry.path) ?? 0)
+      : entry.size;
   }
 
   /** The list view's Size column and `selectedSize()` both read directory totals off this. */
@@ -1325,47 +1417,73 @@ export class Store {
   }
 
   /**
-   * Walk every directory `state.entries` currently lists (bounded
-   * concurrency, so a directory full of subdirectories doesn't fire a
-   * filesystem walk per entry all at once) and fill `dirSizeCache` in as
-   * each one resolves — the list view's Size column and the footer's
-   * selection total both just read the cache, so neither has to know a
-   * walk is even happening. Called from `load()` and `refresh()`, i.e.
-   * whenever `state.entries` changes; already-cached paths (a directory
-   * revisited, or one a rescan didn't touch) are skipped, and any batch
-   * still in flight is aborted first — its queue belongs to a listing that
-   * no longer applies.
+   * Bring `dirSizeCache` in line with the current listing, walking (bounded
+   * concurrency) whatever has no size yet or whose own mtime has changed
+   * since it was measured. Called from `load()` and `refresh()`, i.e.
+   * whenever `state.entries` changes. A walk already running for a directory
+   * that is still listed is left alone, so frequent refreshes can't keep a
+   * large directory from ever getting a size.
    */
   private scheduleDirSizeScan(): void {
-    this.dirSizeBatchAbort?.abort();
-    const abort = new AbortController();
-    this.dirSizeBatchAbort = abort;
-
-    const queue = this.state.entries
-      .filter((e) => this.isSizableDir(e) && !this.dirSizeCache.has(e.path))
-      .map((e) => e.path);
-    if (queue.length === 0) return;
-
-    const workerCount = Math.min(DIR_SIZE_CONCURRENCY, queue.length);
-    for (let i = 0; i < workerCount; i++) this.runDirSizeWorker(queue, abort);
+    this.dirSizeWanted = new Map(
+      this.state.entries
+        .filter((e) => this.isSizableDir(e))
+        .map((e) => [e.path, e.mtimeMs]),
+    );
+    for (const [path, walk] of this.dirSizeWalks) {
+      if (this.dirSizeWanted.has(path)) continue;
+      walk.abort();
+      this.dirSizeWalks.delete(path);
+    }
+    this.dirSizeQueue = [];
+    for (const [path, mtimeMs] of this.dirSizeWanted) {
+      if (this.dirSizeWalks.has(path)) continue;
+      if (this.dirSizeMtimes.get(path) === mtimeMs) continue;
+      this.forgetDirSize(path);
+      this.dirSizeQueue.push(path);
+    }
+    this.startDirSizeWalks();
   }
 
-  private async runDirSizeWorker(
-    queue: string[],
-    abort: AbortController,
-  ): Promise<void> {
-    while (queue.length > 0) {
-      if (abort.signal.aborted) return;
-      const path = queue.shift();
+  private startDirSizeWalks(): void {
+    while (this.dirSizeWalks.size < DIR_SIZE_CONCURRENCY) {
+      const path = this.dirSizeQueue.shift();
       if (path === undefined) return;
-      const bytes = await dirSize(path, { signal: abort.signal }).catch(
-        () => 0,
-      );
-      // A newer batch (navigation, or a rescan of this same directory) may
-      // have superseded this one while the walk was in flight.
-      if (abort.signal.aborted) return;
-      this.dirSizeCache.set(path, bytes);
-      this.notify();
+      this.walkDirSize(path);
+    }
+  }
+
+  private async walkDirSize(path: string): Promise<void> {
+    const mtimeMs = this.dirSizeWanted.get(path);
+    if (mtimeMs === undefined) return;
+    const abort = new AbortController();
+    this.dirSizeWalks.set(path, abort);
+    const bytes = await dirSize(path, { signal: abort.signal }).catch(() => 0);
+    if (this.dirSizeWalks.get(path) !== abort) return; // cancelled
+    this.dirSizeWalks.delete(path);
+    this.dirSizeCache.set(path, bytes);
+    this.dirSizeMtimes.set(path, mtimeMs);
+    // Changed while being walked: show this result, but measure again.
+    if (this.dirSizeWanted.get(path) !== mtimeMs) this.dirSizeQueue.push(path);
+    this.startDirSizeWalks();
+    this.notify();
+  }
+
+  private forgetDirSize(path: string): void {
+    this.dirSizeCache.delete(path);
+    this.dirSizeMtimes.delete(path);
+    this.dirSizeWalks.get(path)?.abort();
+    this.dirSizeWalks.delete(path);
+  }
+
+  /** Forget the size of `dir` and of every directory above it. */
+  private forgetDirSizesFrom(dir: string): void {
+    let path = dir;
+    while (true) {
+      this.forgetDirSize(path);
+      const parent = dirname(path);
+      if (parent === path) return;
+      path = parent;
     }
   }
 
@@ -1374,48 +1492,173 @@ export class Store {
     return this.gitStatusCache;
   }
 
+  /** Changes whenever `gitStatuses()` does, for callers that cache off it. */
+  gitStatusRevision(): number {
+    return this.gitStatusRev;
+  }
+
+  private listedDirs(): string[] {
+    return this.state.entries
+      .filter((e) => this.isSizableDir(e))
+      .map((e) => e.path);
+  }
+
   /**
-   * Same bounded-concurrency batch shape as `scheduleDirSizeScan` above,
-   * for `fsapi/gitStatus.ts`: a cheap `isGitRepoRoot` check for every
-   * directory in `state.entries`, and only for the ones that pass it, the
-   * actual `git status` spawn. Already-cached paths are skipped, including
-   * ones cached as `null` ("checked, not a repo") — a plain subdirectory
-   * doesn't get re-probed on every rescan just because it isn't a repo.
+   * After a navigation: drop whatever was running for the old listing and
+   * check every directory not seen before. Paths cached as `null` ("checked,
+   * not a repo") count as seen.
    */
-  private scheduleGitStatusScan(): void {
+  private restartGitStatusScan(): void {
     this.gitStatusBatchAbort?.abort();
+    this.gitStatusBatchAbort = null;
+    if (this.gitRescanTimer !== null) clearTimeout(this.gitRescanTimer);
+    this.gitRescanTimer = null;
+    this.gitRescanWanted = false;
+    this.lastGitRescanAt = Number.NEGATIVE_INFINITY;
+    this.runGitStatusBatch(
+      this.listedDirs().filter((p) => !this.gitStatusCache.has(p)),
+    );
+  }
+
+  /**
+   * After a refresh: recheck the whole listing, at most once per
+   * `GIT_RESCAN_INTERVAL_MS` and never two batches at once. A request that
+   * comes too early is deferred, not lost, so the last change always shows
+   * up. Old values stay on display until their replacement arrives.
+   */
+  private requestGitRescan(): void {
+    if (this.gitRescanTimer !== null) return;
+    if (this.gitStatusBatchAbort !== null) {
+      this.gitRescanWanted = true;
+      return;
+    }
+    const now = performance.now();
+    const wait = this.lastGitRescanAt + GIT_RESCAN_INTERVAL_MS - now;
+    if (wait > 0) {
+      this.gitRescanTimer = setTimeout(() => {
+        this.gitRescanTimer = null;
+        this.requestGitRescan();
+      }, wait);
+      return;
+    }
+    this.lastGitRescanAt = now;
+    this.runGitStatusBatch(this.listedDirs());
+  }
+
+  /**
+   * Same bounded concurrency as the size walks, for `fsapi/gitStatus.ts`: a
+   * cheap `isGitRepoRoot` check for each path, and the actual `git status`
+   * spawn only for the ones that pass it.
+   */
+  private async runGitStatusBatch(queue: string[]): Promise<void> {
+    if (queue.length === 0) return;
     const abort = new AbortController();
     this.gitStatusBatchAbort = abort;
-
-    const queue = this.state.entries
-      .filter((e) => this.isSizableDir(e) && !this.gitStatusCache.has(e.path))
-      .map((e) => e.path);
-    if (queue.length === 0) return;
-
     const workerCount = Math.min(GIT_STATUS_CONCURRENCY, queue.length);
-    for (let i = 0; i < workerCount; i++) this.runGitStatusWorker(queue, abort);
+    await Promise.all(
+      Array.from({ length: workerCount }, () =>
+        this.runGitStatusWorker(queue, abort.signal),
+      ),
+    );
+    if (this.gitStatusBatchAbort !== abort) return;
+    this.gitStatusBatchAbort = null;
+    if (this.gitRescanWanted) {
+      this.gitRescanWanted = false;
+      this.requestGitRescan();
+    }
   }
 
   private async runGitStatusWorker(
     queue: string[],
-    abort: AbortController,
+    signal: AbortSignal,
   ): Promise<void> {
-    while (queue.length > 0) {
-      if (abort.signal.aborted) return;
+    while (!signal.aborted) {
       const path = queue.shift();
       if (path === undefined) return;
       const isRepo = await isGitRepoRoot(path).catch(() => false);
-      if (abort.signal.aborted) return;
-      if (!isRepo) {
-        this.gitStatusCache.set(path, null);
-        continue;
-      }
-      const status = await gitStatusFor(path, { signal: abort.signal }).catch(
-        () => null,
-      );
-      if (abort.signal.aborted) return;
-      this.gitStatusCache.set(path, status);
+      if (signal.aborted) return;
+      const status = isRepo
+        ? await gitStatusFor(path, { signal }).catch(() => null)
+        : null;
+      if (signal.aborted) return;
+      this.setGitStatus(path, status);
+    }
+  }
+
+  private setGitStatus(path: string, status: GitStatus | null): void {
+    const prev = this.gitStatusCache.get(path);
+    this.gitStatusCache.set(path, status);
+    if (prev?.dirty === status?.dirty && prev?.changes === status?.changes) {
+      return; // looks the same on screen
+    }
+    this.gitStatusRev++;
+    this.notify();
+  }
+
+  // ── jobs ──
+
+  /**
+   * Run one `ops/queue.ts` job behind the progress overlay. Whatever happens
+   * to the job, the overlay and abort controller are gone afterwards. Returns
+   * the job's outcome, or `null` if it never ran or threw, in which case the
+   * error has already been reported and the caller has nothing left to do.
+   */
+  private async runJob<T>(
+    label: string,
+    run: (
+      signal: AbortSignal,
+      onProgress: (progress: JobProgress) => void,
+    ) => Promise<T>,
+    total = 0,
+  ): Promise<T | null> {
+    if (this.jobAbort) {
+      this.setMessage("an operation is already in progress");
+      return null;
+    }
+    const abort = new AbortController();
+    this.jobAbort = abort;
+
+    let lastNotify = Number.NEGATIVE_INFINITY;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const flush = () => {
+      timer = null;
+      lastNotify = performance.now();
       this.notify();
+    };
+    const onProgress = (progress: JobProgress) => {
+      // A late callback must never resurrect the overlay.
+      if (this.jobAbort !== abort) return;
+      this.state.overlay = {
+        kind: "progress",
+        label,
+        bytesDone: 0,
+        bytesTotal: 0,
+        ...progress,
+      };
+      if (timer !== null) return;
+      const wait = lastNotify + PROGRESS_NOTIFY_MS - performance.now();
+      if (wait <= 0) flush();
+      else timer = setTimeout(flush, wait);
+    };
+    const finish = () => {
+      if (timer !== null) clearTimeout(timer);
+      this.jobAbort = null;
+      this.state.overlay = null;
+      this.notify();
+    };
+
+    onProgress({ done: 0, total, currentPath: "" });
+    try {
+      const outcome = await run(abort.signal, onProgress);
+      finish();
+      return outcome;
+    } catch (err) {
+      finish();
+      // It may have changed something before failing. refresh() first, since
+      // it can set a message of its own.
+      await this.refresh(this.state.cwd);
+      this.setMessage(`${label} failed: ${errorMessage(err)}`, "error");
+      return null;
     }
   }
 
@@ -1469,39 +1712,10 @@ export class Store {
       return;
     }
 
-    const abort = new AbortController();
-    this.pasteAbort = abort;
-    this.state.overlay = {
-      kind: "progress",
-      label: "Copying",
-      done: 0,
-      total: 0,
-      currentPath: "",
-      bytesDone: 0,
-      bytesTotal: 0,
-    };
-    this.notify();
-
-    let outcome: PasteOutcome;
-    try {
-      outcome = await runPasteJob({
-        destDir,
-        sources: present,
-        signal: abort.signal,
-        onProgress: (p) => {
-          // A stale callback from a paste that already finished (or was
-          // superseded) must never resurrect the overlay — see the
-          // `pasteAbort` field comment.
-          if (this.pasteAbort !== abort) return;
-          this.state.overlay = { kind: "progress", label: "Copying", ...p };
-          this.notify();
-        },
-      });
-    } finally {
-      if (this.pasteAbort === abort) this.pasteAbort = null;
-    }
-
-    this.state.overlay = null;
+    const outcome = await this.runJob("Copying", (signal, onProgress) =>
+      runPasteJob({ destDir, sources: present, signal, onProgress }),
+    );
+    if (!outcome) return;
     if (outcome.copiedSources.length > 0 && !outcome.cancelled) {
       this.state.clipboard = null;
     }
@@ -1540,41 +1754,17 @@ export class Store {
       return;
     }
 
-    const abort = new AbortController();
-    this.pasteAbort = abort;
-    this.state.overlay = {
-      kind: "progress",
-      label: "Moving",
-      done: 0,
-      total: 0,
-      currentPath: "",
-      bytesDone: 0,
-      bytesTotal: 0,
-    };
-    this.notify();
-
-    let outcome: CutOutcome;
-    try {
-      outcome = await runCutJob({
-        destDir,
-        sources: present,
-        signal: abort.signal,
-        onProgress: (p) => {
-          if (this.pasteAbort !== abort) return;
-          this.state.overlay = { kind: "progress", label: "Moving", ...p };
-          this.notify();
-        },
-      });
-    } finally {
-      if (this.pasteAbort === abort) this.pasteAbort = null;
-    }
-
-    this.state.overlay = null;
-    if (outcome.movedSources.length > 0 && !outcome.cancelled) {
-      // The sources are gone — see the file header on why only the ones
-      // that actually moved get their marks dropped.
-      this.state.clipboard = null;
-      for (const src of outcome.movedSources) this.state.marked.delete(src);
+    const outcome = await this.runJob("Moving", (signal, onProgress) =>
+      runCutJob({ destDir, sources: present, signal, onProgress }),
+    );
+    if (!outcome) return;
+    const settled = outcome.movedSources.length + outcome.unchanged.length;
+    if (settled > 0 && !outcome.cancelled) this.state.clipboard = null;
+    for (const src of outcome.movedSources) {
+      // The source is gone — see the file header on why only the ones that
+      // actually moved get their marks dropped.
+      this.state.marked.delete(src);
+      this.forgetDirSizesFrom(dirname(src));
     }
     this.reportCutOutcome(outcome, missing.length);
     // Same directory, just updated — refresh() preserves the cursor by
@@ -1582,23 +1772,9 @@ export class Store {
     await this.refresh(this.state.cwd);
   }
 
-  /** Esc while the progress overlay is open (see keymap.ts's Escape precedence). */
-  cancelPaste(): void {
-    this.pasteAbort?.abort();
-  }
-
-  /**
-   * Esc while the progress overlay is open, Phase 7 version — main.ts's
-   * `closeOverlay` case calls this instead of `cancelPaste()` for a
-   * "Deleting" progress overlay. Aborts whichever of `pasteAbort`/
-   * `deleteAbort`/`archiveAbort` is actually set; harmless to call all
-   * three since at most one is ever non-null (`ops/queue.ts`'s
-   * `jobInFlight` guarantees only one job runs at a time).
-   */
+  /** Esc while the progress overlay is open: cancel whichever job is running. */
   cancelOperation(): void {
-    this.pasteAbort?.abort();
-    this.deleteAbort?.abort();
-    this.archiveAbort?.abort();
+    this.jobAbort?.abort();
   }
 
   private reportPasteOutcome(
@@ -1615,14 +1791,10 @@ export class Store {
     if (outcome.skipped.length > 0) {
       parts.push(`${outcome.skipped.length} rejected`);
     }
-    if (outcome.errors.length > 0) {
-      parts.push(
-        `${outcome.errors.length} error${outcome.errors.length === 1 ? "" : "s"}`,
-      );
-    }
     if (vanishedCount > 0) {
       parts.push(`${vanishedCount} vanished`);
     }
+    if (outcome.errors.length > 0) parts.push(describeErrors(outcome.errors));
     const kind: Message["kind"] =
       outcome.errors.length > 0 || outcome.skipped.length > 0
         ? "error"
@@ -1641,17 +1813,17 @@ export class Store {
       const n = outcome.movedSources.length;
       parts.push(`moved ${n} item${n === 1 ? "" : "s"}`);
     }
+    if (outcome.unchanged.length > 0) {
+      const n = outcome.unchanged.length;
+      parts.push(`${n} item${n === 1 ? "" : "s"} already here`);
+    }
     if (outcome.skipped.length > 0) {
       parts.push(`${outcome.skipped.length} rejected`);
-    }
-    if (outcome.errors.length > 0) {
-      parts.push(
-        `${outcome.errors.length} error${outcome.errors.length === 1 ? "" : "s"}`,
-      );
     }
     if (vanishedCount > 0) {
       parts.push(`${vanishedCount} vanished`);
     }
+    if (outcome.errors.length > 0) parts.push(describeErrors(outcome.errors));
     const kind: Message["kind"] =
       outcome.errors.length > 0 || outcome.skipped.length > 0
         ? "error"
@@ -1893,33 +2065,52 @@ export class Store {
    * sentence the plan asks for: "Delete 3 items, including directory
    * 'build/' (412 files)?" — see `buildDeleteMessage`. Targets are the
    * marked set, or the cursor entry when nothing is marked, same as copy/
-   * cut (`clipboardCandidatePaths`) — minus anything that equals the
-   * current directory itself. That last filter matters because marks
-   * persist across navigation: marking a directory, `cd`-ing into it, and
-   * pressing delete is a real way to end up with the cwd itself as a
-   * target, which the plan explicitly forbids ("refuse to delete the
-   * current directory itself"). The synthetic ".." row can never appear
+   * cut (`clipboardCandidatePaths`). Refuses outright when one of them is
+   * the current directory or contains it: marks persist across navigation,
+   * so marking a directory, `cd`-ing somewhere below it, and pressing delete
+   * is a real way to get there. The synthetic ".." row can never appear
    * here at all — `clipboardCandidatePaths` already excludes it, the same
    * way it's excluded from marking in the first place.
    */
   async startDelete(): Promise<void> {
     if (this.state.overlay) return;
     if (this.refuseInsideArchive()) return;
-    const all = this.clipboardCandidatePaths();
-    if (all.length === 0) {
+    const targets = this.clipboardCandidatePaths();
+    if (targets.length === 0) {
       this.setMessage("nothing to delete");
       return;
     }
-    const targets = all.filter((p) => p !== this.state.cwd);
-    if (targets.length < all.length) {
-      this.setMessage("cannot delete the current directory", "error");
-    }
-    if (targets.length === 0) return;
+    if (this.refuseDeletingCwd(targets)) return;
 
+    const cwd = this.state.cwd;
     const message = await this.buildDeleteMessage(targets);
-    if (this.state.overlay) return; // an overlay could have opened during the count above
+    // An overlay could have opened, or a navigation landed, during the count.
+    if (this.state.overlay || this.state.cwd !== cwd) return;
     this.state.overlay = { kind: "confirm", message, paths: targets };
     this.notify();
+  }
+
+  private refuseDeletingCwd(targets: string[]): boolean {
+    const cwd = resolve(this.state.cwd);
+    const realCwd = realpathOr(cwd);
+    // Targets are resolved up to their parent only: deleting a symlink
+    // removes the link, not what it points at.
+    const realParents = new Map<string, string>();
+    const hit = targets.some((target) => {
+      const path = resolve(target);
+      if (isWithin(cwd, path)) return true;
+      const parent = dirname(path);
+      const realParent = realParents.get(parent) ?? realpathOr(parent);
+      realParents.set(parent, realParent);
+      return isWithin(realCwd, join(realParent, basename(path)));
+    });
+    if (hit) {
+      this.setMessage(
+        "cannot delete the current directory or one containing it",
+        "error",
+      );
+    }
+    return hit;
   }
 
   /**
@@ -1945,21 +2136,26 @@ export class Store {
       return capped ? `${count}+` : `${count}`;
     };
 
+    // Marks survive navigation, so some targets may not be on screen.
+    const outside = paths.filter((p) => dirname(p) !== this.state.cwd).length;
+
     if (infos.length === 1) {
+      const where = outside > 0 ? " (outside this folder)" : "";
       const info = infos[0];
       if (!info) return "Delete this item?";
       const name = basename(info.path);
-      if (!info.isDir) return `Delete '${name}'?`;
+      if (!info.isDir) return `Delete '${name}'${where}?`;
       const n = await countText(info.path);
-      return `Delete directory '${name}/' (${n} file${n === "1" ? "" : "s"})?`;
+      return `Delete directory '${name}/'${where} (${n} file${n === "1" ? "" : "s"})?`;
     }
 
     const n = infos.length;
+    const where = outside > 0 ? ` (${outside} outside this folder)` : "";
     const dir = infos.find((i) => i.isDir);
-    if (!dir) return `Delete ${n} items?`;
+    if (!dir) return `Delete ${n} items${where}?`;
     const dirName = basename(dir.path);
     const count = await countText(dir.path);
-    return `Delete ${n} items, including directory '${dirName}/' (${count} file${count === "1" ? "" : "s"})?`;
+    return `Delete ${n} items${where}, including directory '${dirName}/' (${count} file${count === "1" ? "" : "s"})?`;
   }
 
   /**
@@ -1979,44 +2175,25 @@ export class Store {
     if (!overlay || overlay.kind !== "confirm") return;
     const paths = overlay.paths;
 
-    const abort = new AbortController();
-    this.deleteAbort = abort;
-    this.state.overlay = {
-      kind: "progress",
-      label: "Deleting",
-      done: 0,
-      total: paths.length,
-      currentPath: "",
-      bytesDone: 0,
-      bytesTotal: 0,
-    };
-    this.notify();
-
-    let outcome: DeleteOutcome;
-    try {
-      outcome = await runDeleteJob({
-        sources: paths,
-        signal: abort.signal,
-        onProgress: (p) => {
-          if (this.deleteAbort !== abort) return;
-          this.state.overlay = {
-            kind: "progress",
-            label: "Deleting",
-            done: p.done,
-            total: p.total,
-            currentPath: p.currentPath,
-            bytesDone: 0,
-            bytesTotal: 0,
-          };
-          this.notify();
-        },
-      });
-    } finally {
-      if (this.deleteAbort === abort) this.deleteAbort = null;
+    // Checked again: a navigation already under way when the confirmation
+    // opened may have landed since.
+    if (this.refuseDeletingCwd(paths)) {
+      this.cancelDelete();
+      return;
     }
 
-    this.state.overlay = null;
-    for (const p of outcome.deletedSources) this.state.marked.delete(p);
+    const outcome = await this.runJob(
+      "Deleting",
+      (signal, onProgress) =>
+        runDeleteJob({ sources: paths, signal, onProgress }),
+      paths.length,
+    );
+    if (!outcome) return;
+
+    for (const p of outcome.deletedSources) {
+      this.state.marked.delete(p);
+      this.forgetDirSizesFrom(dirname(p));
+    }
     // refresh() before reportDeleteOutcome(): refresh() can set its own "N
     // marks dropped" message when the rescan prunes a stale mark, which
     // would otherwise silently clobber this method's own outcome message —
@@ -2048,9 +2225,7 @@ export class Store {
       parts.push(`deleted ${n} item${n === 1 ? "" : "s"}`);
     }
     if (outcome.errors.length > 0) {
-      parts.push(
-        `${outcome.errors.length} error${outcome.errors.length === 1 ? "" : "s"}`,
-      );
+      parts.push(describeErrors(outcome.errors));
     }
     const kind: Message["kind"] = outcome.errors.length > 0 ? "error" : "info";
     this.setMessage(
@@ -2108,36 +2283,11 @@ export class Store {
     sources: string[],
     displayName: string,
   ): Promise<void> {
-    const abort = new AbortController();
-    this.archiveAbort = abort;
-    this.state.overlay = {
-      kind: "progress",
-      label: "Zipping",
-      done: 0,
-      total: 0,
-      currentPath: "",
-      bytesDone: 0,
-      bytesTotal: 0,
-    };
-    this.notify();
+    const outcome = await this.runJob("Zipping", (signal, onProgress) =>
+      runCreateArchiveJob({ zipPath, sources, signal, onProgress }),
+    );
+    if (!outcome) return;
 
-    let outcome: CreateArchiveOutcome;
-    try {
-      outcome = await runCreateArchiveJob({
-        zipPath,
-        sources,
-        signal: abort.signal,
-        onProgress: (p) => {
-          if (this.archiveAbort !== abort) return;
-          this.state.overlay = { kind: "progress", label: "Zipping", ...p };
-          this.notify();
-        },
-      });
-    } finally {
-      if (this.archiveAbort === abort) this.archiveAbort = null;
-    }
-
-    this.state.overlay = null;
     const parts: string[] = [];
     if (outcome.cancelled) {
       parts.push("zip cancelled");
@@ -2145,9 +2295,7 @@ export class Store {
       parts.push(`created '${displayName}'`);
     }
     if (outcome.errors.length > 0) {
-      parts.push(
-        `${outcome.errors.length} error${outcome.errors.length === 1 ? "" : "s"}`,
-      );
+      parts.push(describeErrors(outcome.errors));
     }
     const kind: Message["kind"] = outcome.errors.length > 0 ? "error" : "info";
     // refresh() before setMessage() — see submitPrompt's mkdir branch for
@@ -2200,36 +2348,12 @@ export class Store {
       return;
     }
 
-    const abort = new AbortController();
-    this.archiveAbort = abort;
-    this.state.overlay = {
-      kind: "progress",
-      label: "Extracting",
-      done: 0,
-      total: 0,
-      currentPath: "",
-      bytesDone: 0,
-      bytesTotal: 0,
-    };
-    this.notify();
+    const zipPath = entry.path;
+    const outcome = await this.runJob("Extracting", (signal, onProgress) =>
+      runExtractArchiveJob({ zipPath, destDir, signal, onProgress }),
+    );
+    if (!outcome) return;
 
-    let outcome: ExtractArchiveOutcome;
-    try {
-      outcome = await runExtractArchiveJob({
-        zipPath: entry.path,
-        destDir,
-        signal: abort.signal,
-        onProgress: (p) => {
-          if (this.archiveAbort !== abort) return;
-          this.state.overlay = { kind: "progress", label: "Extracting", ...p };
-          this.notify();
-        },
-      });
-    } finally {
-      if (this.archiveAbort === abort) this.archiveAbort = null;
-    }
-
-    this.state.overlay = null;
     const parts: string[] = [];
     if (outcome.cancelled) {
       parts.push("extraction cancelled");
@@ -2239,9 +2363,7 @@ export class Store {
       );
     }
     if (outcome.errors.length > 0) {
-      parts.push(
-        `${outcome.errors.length} error${outcome.errors.length === 1 ? "" : "s"}`,
-      );
+      parts.push(describeErrors(outcome.errors));
     }
     const kind: Message["kind"] = outcome.errors.length > 0 ? "error" : "info";
     await this.refresh(this.state.cwd);
@@ -2254,11 +2376,13 @@ export class Store {
   // ── permissions / chmod (Phase 7) ──
 
   /**
-   * Open the chmod editor, seeded from the first target's already-scanned
-   * `mode` — no fresh `lstat` needed, `Entry.mode` is already on hand from
-   * the last scan, so unlike `startDelete` this is synchronous. Targets are
-   * the marked set, or the cursor entry when nothing is marked, same as
-   * copy/cut/delete.
+   * Open the chmod editor, seeded from the first target that isn't a
+   * symlink. Targets are the marked set, or the cursor entry when nothing is
+   * marked, same as copy/cut/delete. The mode is read fresh, since a marked
+   * target may not be in the current listing.
+   *
+   * Symlinks are refused: chmod(2) follows them, so the grid would show the
+   * link's own meaningless 0777 and then write that to its target.
    *
    * `specialExplicit` starts false: until the user types a full 4-digit
    * octal, `applyPermissions` re-reads and preserves each target's OWN
@@ -2275,9 +2399,26 @@ export class Store {
       this.setMessage("nothing to change permissions on");
       return;
     }
-    const list = this.visibleEntries();
-    const seed = list.find((e) => e.path === paths[0]);
-    const seedMode = seed?.mode ?? 0o644;
+    let seedMode: number | null = null;
+    let sawSymlink = false;
+    for (const path of paths) {
+      try {
+        const st = lstatSync(path);
+        if (st.isSymbolicLink()) {
+          sawSymlink = true;
+          continue;
+        }
+        seedMode = st.mode;
+        break;
+      } catch {
+        // Vanished; applyPermissions reports it if anything else is left.
+      }
+    }
+    if (seedMode === null && sawSymlink) {
+      this.setMessage("cannot change permissions of a symlink", "error");
+      return;
+    }
+    seedMode ??= 0o644;
     this.state.overlay = {
       kind: "permissions",
       paths,
@@ -2384,10 +2525,15 @@ export class Store {
     const { paths, rwxBits, specialBits, specialExplicit } = overlay;
 
     let succeeded = 0;
+    let symlinks = 0;
     const failures: string[] = [];
     for (const path of paths) {
       try {
         const st = await lstat(path);
+        if (st.isSymbolicLink()) {
+          symlinks++;
+          continue;
+        }
         const newMode = specialExplicit
           ? (st.mode & ~0o7777) | (specialBits << 9) | rwxBits
           : (st.mode & ~0o777) | rwxBits;
@@ -2410,6 +2556,9 @@ export class Store {
     }
     if (failures.length > 0) {
       parts.push(`${failures.length} failed`);
+    }
+    if (symlinks > 0) {
+      parts.push(`${symlinks} symlink${symlinks === 1 ? "" : "s"} skipped`);
     }
     // refresh() before setMessage() — see submitPrompt's mkdir branch for
     // why: refresh() can set its own "N marks dropped" message, which would
@@ -2574,17 +2723,47 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** A count, plus the message of the first: the status line has no room for more. */
+function describeErrors(errors: { message: string }[]): string {
+  const first = errors[0]?.message ?? "";
+  return errors.length === 1
+    ? `1 error: ${first}`
+    : `${errors.length} errors, first: ${first}`;
+}
+
+/** Whether `path` is `dir` itself or anything below it. Both absolute and normalised. */
+function isWithin(path: string, dir: string): boolean {
+  return path === dir || path.startsWith(dir.endsWith(sep) ? dir : dir + sep);
+}
+
+/** `path` with symlinks resolved, or unchanged when that fails. */
+function realpathOr(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/** Single-quote `path` for a POSIX shell unless every character is safe bare. */
+function shellQuote(path: string): string {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(path)) return path;
+  return `'${path.replaceAll("'", "'\\''")}'`;
+}
+
 /**
- * `~` for the user's home directory itself, `~/rest` for a path inside it,
- * the path unchanged otherwise. Applied to the text `pathClipboardText`
- * puts on the system clipboard — the display paths elsewhere (header,
- * rows) keep their full form; only the copy-path payload is shortened.
+ * `path` as text safe to paste into a shell: `~` for the user's home
+ * directory itself, `~/rest` for a path inside it, quoted where needed. The
+ * `~/` stays outside the quotes, since a quoted tilde isn't expanded. Only
+ * for the copy-path payload; displayed paths keep their full, literal form.
  */
-function shortenHomePath(path: string): string {
+function shellPath(path: string): string {
   const home = homedir();
   if (path === home) return "~";
-  if (path.startsWith(`${home}/`)) return `~${path.slice(home.length)}`;
-  return path;
+  if (path.startsWith(`${home}/`)) {
+    return `~/${shellQuote(path.slice(home.length + 1))}`;
+  }
+  return shellQuote(path);
 }
 
 /**

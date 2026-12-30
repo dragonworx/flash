@@ -99,10 +99,9 @@ export function disableFocusReporting(): string {
 }
 
 /**
- * Ask the terminal to wrap pasted text in `\x1b[200~` / `\x1b[201~`. flash
- * never turns this on — herdr enables it for every pane on its own, so
- * `caps.ts` explicitly disables it on entry and on restore. `term/input.ts`
- * also discards the markers defensively in case one arrives anyway.
+ * Ask the terminal to wrap pasted text in `\x1b[200~` / `\x1b[201~`, so
+ * `term/input.ts` can tell a paste from typing and pasted characters never
+ * run as keybindings. `caps.ts` enables it on entry, disables it on restore.
  */
 export function enableBracketedPaste(): string {
   return `${ESC}?2004h`;

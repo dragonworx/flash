@@ -28,8 +28,8 @@
 // function, not two copies of the same logic, so there is exactly one place
 // that decides a destination name is safe to write to.
 
-import { readdir } from "node:fs/promises";
-import { basename } from "node:path";
+import { readdir, realpath } from "node:fs/promises";
+import { basename, dirname } from "node:path";
 import {
   type ArchiveError,
   type ArchiveProgress,
@@ -52,12 +52,17 @@ type PlannedJob = { src: string; destName: string };
  * against the destination's actual listing (plus whatever earlier sources
  * in this same batch already claimed), exactly once. See the file header
  * for why this one function is what makes conflict resolution "before
- * `rename`" true for the cut path.
+ * `rename`" true for the cut path. `listError` is set when `destDir` could
+ * not be read, in which case the destination names are NOT conflict-free.
  */
 async function planJobs(
   sources: string[],
   destDir: string,
-): Promise<{ jobs: PlannedJob[]; skipped: SkippedSource[] }> {
+): Promise<{
+  jobs: PlannedJob[];
+  skipped: SkippedSource[];
+  listError: string | null;
+}> {
   const skipped: SkippedSource[] = [];
   const accepted: string[] = [];
   for (const src of sources) {
@@ -67,16 +72,15 @@ async function planJobs(
   }
 
   // A destDir that fails to read here degrades conflict resolution to "no
-  // known collisions" rather than failing the whole operation —
-  // COPYFILE_EXCL in copy.ts is still the real backstop on the copy path;
-  // there is no equivalent backstop on the move/rename path (see
-  // move.ts's file header), so this readdir failing is a real, if rare,
-  // gap there.
+  // known collisions". The copy path carries on regardless, because
+  // copy.ts's exclusive create is the real backstop there; `rename` has no
+  // equivalent, so `runCutJob` refuses to continue on `listError`.
   let existing = new Set<string>();
+  let listError: string | null = null;
   try {
     existing = new Set(await readdir(destDir));
-  } catch {
-    // see comment above
+  } catch (err) {
+    listError = err instanceof Error ? err.message : String(err);
   }
 
   const jobs = accepted.map((src) => {
@@ -85,7 +89,16 @@ async function planJobs(
     return { src, destName: name };
   });
 
-  return { jobs, skipped };
+  return { jobs, skipped, listError };
+}
+
+/** Whether `src` already lives directly in `destDir`, symlinks resolved. */
+async function isAlreadyIn(src: string, destDir: string): Promise<boolean> {
+  try {
+    return (await realpath(dirname(src))) === (await realpath(destDir));
+  } catch {
+    return false; // let the guard or the move itself report what's wrong
+  }
 }
 
 let jobInFlight = false;
@@ -152,6 +165,8 @@ export type CutOutcome = {
   cancelled: boolean;
   /** Sources rejected by the containment guard before moving ever started. */
   skipped: SkippedSource[];
+  /** Sources already in `destDir`, deliberately left where they are. */
+  unchanged: string[];
 };
 
 export type CutOptions = {
@@ -176,14 +191,26 @@ export async function runCutJob(opts: CutOptions): Promise<CutOutcome> {
         src,
         message: "an operation is already in progress",
       })),
+      unchanged: [],
     };
   }
 
   jobInFlight = true;
   try {
-    const { jobs, skipped } = await planJobs(opts.sources, opts.destDir);
-    if (jobs.length === 0) {
-      return { movedSources: [], errors: [], cancelled: false, skipped };
+    const unchanged: string[] = [];
+    const sources: string[] = [];
+    for (const src of opts.sources) {
+      const inPlace = await isAlreadyIn(src, opts.destDir);
+      (inPlace ? unchanged : sources).push(src);
+    }
+
+    const { jobs, skipped, listError } = await planJobs(sources, opts.destDir);
+    if (jobs.length === 0 || listError !== null) {
+      const errors =
+        jobs.length > 0 && listError !== null
+          ? [{ path: opts.destDir, message: listError }]
+          : [];
+      return { movedSources: [], errors, cancelled: false, skipped, unchanged };
     }
 
     const outcome: MoveOutcome = await moveAll(jobs, {
@@ -195,7 +222,7 @@ export async function runCutJob(opts: CutOptions): Promise<CutOutcome> {
       streamChunkBytes: opts.streamChunkBytes,
     });
 
-    return { ...outcome, skipped };
+    return { ...outcome, skipped, unchanged };
   } finally {
     jobInFlight = false;
   }

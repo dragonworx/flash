@@ -75,7 +75,7 @@ function write(seq: string): void {
 
 /**
  * Enter the full-screen session: alternate screen, hidden cursor, raw stdin,
- * focus reporting on. Exits the process with a clear message if stdin is not
+ * focus reporting and bracketed paste on. Exits the process with a clear message if stdin is not
  * a TTY, rather than crashing on a missing `setRawMode`.
  */
 export function enterSession(): void {
@@ -93,10 +93,9 @@ export function enterSession(): void {
   write(ansi.hideCursor());
   process.stdin.setRawMode(true);
   write(ansi.enableFocusReporting());
-  // herdr turns bracketed paste on for every pane it spawns; flash has no
-  // use for it and disables it defensively rather than trusting it stays
-  // off (see ansi.ts and term/input.ts).
-  write(ansi.disableBracketedPaste());
+  // Without this, pasted text arrives as ordinary keystrokes and runs as
+  // keybindings (see term/input.ts).
+  write(ansi.enableBracketedPaste());
   sessionActive = true;
 }
 

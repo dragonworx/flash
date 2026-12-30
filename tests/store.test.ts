@@ -20,6 +20,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../src/state/store.ts";
+import { until } from "./helpers.ts";
 
 let root: string;
 
@@ -76,7 +77,7 @@ describe("Store.selectedSize", () => {
     // listing (see `Store.scheduleDirSizeScan`), so it isn't available on
     // the same tick.
     expect(store.selectedSize()).toBe(0);
-    await Bun.sleep(300);
+    await until(() => store.selectedSize() === 4);
     expect(store.selectedSize()).toBe(4); // alpha/leaf.txt, contents "leaf"
   });
 
@@ -88,7 +89,7 @@ describe("Store.selectedSize", () => {
       store.toggleMarkAtCursor();
     }
     expect(store.selectedSize()).toBe(3); // "top" only — alpha not resolved yet
-    await Bun.sleep(300);
+    await until(() => store.selectedSize() === 7);
     expect(store.selectedSize()).toBe(7); // "top" (3) + alpha/leaf.txt (4)
   });
 
@@ -102,7 +103,7 @@ describe("Store.selectedSize", () => {
     const store = await makeLoadedStore();
     const list = store.visibleEntries();
     store.setCursorIndex(list.findIndex((e) => e.name === "alpha"));
-    await Bun.sleep(300); // let the whole-listing batch scan resolve
+    await until(() => store.dirSizes().get(join(root, "alpha")) === 4); // let the whole-listing batch scan resolve
     store.setCursorIndex(list.findIndex((e) => e.name === "top.txt"));
     // No further delay needed — alpha's cached total simply isn't part of
     // this selection.
@@ -113,7 +114,7 @@ describe("Store.selectedSize", () => {
 describe("Store.dirSizes", () => {
   it("fills in every directory in the listing, not just the selection", async () => {
     const store = await makeLoadedStore();
-    await Bun.sleep(300);
+    await until(() => store.dirSizes().size === 2);
     const list = store.visibleEntries();
     const alphaPath = list.find((e) => e.name === "alpha")?.path ?? "";
     const betaPath = list.find((e) => e.name === "beta")?.path ?? "";
@@ -123,7 +124,7 @@ describe("Store.dirSizes", () => {
 
   it("reuses a cached total when the same directory is revisited, with no further delay", async () => {
     const store = await makeLoadedStore();
-    await Bun.sleep(300);
+    await until(() => store.dirSizes().get(join(root, "alpha")) === 4);
     const alphaPath =
       store.visibleEntries().find((e) => e.name === "alpha")?.path ?? "";
     expect(store.dirSizes().get(alphaPath)).toBe(4);
@@ -133,20 +134,20 @@ describe("Store.dirSizes", () => {
     expect(store.dirSizes().get(alphaPath)).toBe(4);
   });
 
-  it("drops a rescanned directory's own cached total so it's recomputed", async () => {
+  it("recomputes a listed directory's total when its own contents changed", async () => {
     const scanRoot = mkdtempSync(join(tmpdir(), "flash-store-dirsize-test-"));
     mkdirSync(join(scanRoot, "sub"));
     writeFileSync(join(scanRoot, "sub", "a.txt"), "a"); // 1 byte
     try {
       const store = await makeLoadedStore(scanRoot);
-      await Bun.sleep(300);
+      await until(() => store.dirSizes().get(join(scanRoot, "sub")) === 1);
       const subPath =
         store.visibleEntries().find((e) => e.name === "sub")?.path ?? "";
       expect(store.dirSizes().get(subPath)).toBe(1);
 
       writeFileSync(join(scanRoot, "sub", "b.txt"), "bb"); // +2 bytes
       await store.refresh(scanRoot);
-      await Bun.sleep(300);
+      await until(() => store.dirSizes().get(join(scanRoot, "sub")) === 3);
       expect(store.dirSizes().get(subPath)).toBe(3);
     } finally {
       rmSync(scanRoot, { recursive: true, force: true });
@@ -182,7 +183,7 @@ describe("Store.gitStatuses", () => {
       mkdirSync(join(scanRoot, "plain"));
 
       const store = await makeLoadedStore(scanRoot);
-      await Bun.sleep(300);
+      await until(() => store.gitStatuses().size === 2);
       const list = store.visibleEntries();
       const repoPath = list.find((e) => e.name === "repo")?.path ?? "";
       const plainPath = list.find((e) => e.name === "plain")?.path ?? "";
@@ -205,7 +206,9 @@ describe("Store.gitStatuses", () => {
       writeFileSync(join(repo, "a.txt"), "a"); // untracked
 
       const store = await makeLoadedStore(scanRoot);
-      await Bun.sleep(300);
+      await until(
+        () => store.gitStatuses().get(join(scanRoot, "repo"))?.changes === 1,
+      );
       const repoPath =
         store.visibleEntries().find((e) => e.name === "repo")?.path ?? "";
 
@@ -228,14 +231,18 @@ describe("Store.gitStatuses", () => {
       run(repo, ["commit", "--quiet", "-m", "initial"]);
 
       const store = await makeLoadedStore(scanRoot);
-      await Bun.sleep(300);
+      await until(
+        () => store.gitStatuses().get(join(scanRoot, "repo"))?.changes === 0,
+      );
       const repoPath =
         store.visibleEntries().find((e) => e.name === "repo")?.path ?? "";
       expect(store.gitStatuses().get(repoPath)?.dirty).toBe(false);
 
       writeFileSync(join(repo, "b.txt"), "b"); // now dirty
       await store.refresh(scanRoot);
-      await Bun.sleep(300);
+      await until(
+        () => store.gitStatuses().get(join(scanRoot, "repo"))?.changes === 1,
+      );
       expect(store.gitStatuses().get(repoPath)).toEqual({
         dirty: true,
         changes: 1,

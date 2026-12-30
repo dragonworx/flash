@@ -19,7 +19,8 @@
 //
 // Every read here is tolerant of a missing or malformed file: no bookmarks
 // yet, a GOTO_HOME that doesn't exist, or a hand-edited config.json that
-// fails to parse all just yield an empty list rather than throwing.
+// fails to parse all just yield an empty list rather than throwing, and an
+// entry whose value isn't a usable path is dropped.
 
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -57,14 +58,20 @@ export function orderByLastUsed(
  */
 export function loadGotoBookmarks(): GotoBookmark[] {
   const home = resolveGotoHome();
-  const config = readJsonObject(join(home, "config.json")) as Record<
-    string,
-    string
-  >;
-  const usage = readJsonObject(join(home, ".usage.json")) as Record<
-    string,
-    number
-  >;
-  const names = orderByLastUsed(Object.keys(config), usage);
-  return names.map((name) => ({ name, path: config[name] ?? "" }));
+  const paths = new Map<string, string>();
+  for (const [name, path] of Object.entries(
+    readJsonObject(join(home, "config.json")),
+  )) {
+    if (typeof path === "string" && path !== "") paths.set(name, path);
+  }
+  const usage: Record<string, number> = {};
+  for (const [name, at] of Object.entries(
+    readJsonObject(join(home, ".usage.json")),
+  )) {
+    if (typeof at === "number") usage[name] = at;
+  }
+  return orderByLastUsed([...paths.keys()], usage).map((name) => ({
+    name,
+    path: paths.get(name) ?? "",
+  }));
 }

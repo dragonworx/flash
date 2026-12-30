@@ -456,7 +456,7 @@ export function renderListView(
   y: number,
   width: number,
   height: number,
-  entries: Entry[],
+  entries: readonly Entry[],
   cursor: number,
   scrollTop: number,
   layout: ListLayout,
