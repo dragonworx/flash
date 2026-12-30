@@ -1,6 +1,6 @@
 node_modules/
 dist/
-!dist/flash
+/testbin
 *.log
 
 # Created at test setup, not committed — see tests/scan.test.ts and

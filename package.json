@@ -7,6 +7,9 @@
   "bin": {
     "flash": "./dist/flash.js"
   },
+  "files": [
+    "dist/flash.js"
+  ],
   "scripts": {
     "dev": "bun --hot run src/main.ts",
     "start": "bun run src/main.ts",
@@ -17,20 +20,22 @@
     "build:all": "bun build.ts --all",
     "mount": "bun build.ts --binary && mkdir -p \"${FLASH_BIN_DIR:-$HOME/.local/bin}\" && install -m755 dist/flash \"${FLASH_BIN_DIR:-$HOME/.local/bin}/flash\" && printf 'mounted -> %s/flash\\n' \"${FLASH_BIN_DIR:-$HOME/.local/bin}\"",
     "unmount": "rm -f \"${FLASH_BIN_DIR:-$HOME/.local/bin}/flash\" && printf 'unmounted from %s\\n' \"${FLASH_BIN_DIR:-$HOME/.local/bin}\"",
-    "test": "bun test",
+    "test": "bun test --parallel",
     "typecheck": "tsc --noEmit",
-    "lint": "bunx biome check src/ tests/",
-    "lint:fix": "bunx biome check --write src/ tests/",
+    "lint": "biome check src/ tests/ build.ts",
+    "lint:fix": "biome check --write src/ tests/ build.ts",
+    "check": "bun run typecheck && bun run lint && bun run test",
+    "prepack": "bun build.ts --minify",
     "clean": "rm -rf dist",
     "bump": "bunx bumpp --no-push",
-    "reset": "stty sane; printf '\\e[?1049l\\e[?25h\\e[0m'"
+    "reset": "stty sane; printf '\\e[?1049l\\e[?2004l\\e[?25h\\e[0m'"
   },
   "dependencies": {
     "fflate": "^0.8.3"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",
-    "@types/bun": "latest",
+    "@types/bun": "^1.3.14",
     "typescript": "^5.9.3"
   },
   "trustedDependencies": [

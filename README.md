@@ -109,14 +109,15 @@ back to the config file whenever you change them in-app.
 
 Press `?` inside flash for the full, always-current list — generated
 straight from the same table below, so it can never drift from what a key
-actually does. `Esc` is context-sensitive: closes an overlay › clears marks
-› leaves an archive › goes up a directory (first match wins). `←`, `h`, and
+actually does. `Esc` is context-sensitive: closes an overlay › clears the
+filter › clears marks › leaves an archive › goes up a directory (first match
+wins). `←`, `h`, and
 `Backspace` always go up.
 
 | Keys | Action |
 | --- | --- |
 | **Navigation** | |
-| `Esc` | Close overlay › clear marks › leave archive › go up (first that applies) |
+| `Esc` | Close overlay › clear filter › clear marks › leave archive › go up (first that applies) |
 | `↑` `↓` | Move (list) · move a row (grid) |
 | `←` `→` | Go up / open (list) · move left/right (grid) |
 | `k` `j` | Move cursor up / down |
@@ -125,6 +126,8 @@ actually does. `Esc` is context-sensitive: closes an overlay › clears marks
 | `PgUp` `PgDn` | Page up / down |
 | `Home` `End` | Jump to first / last entry |
 | `b` | Open goto bookmarks and jump to one |
+| `` ` `` | Jump to your home directory |
+| `/` | Filter the current listing by name |
 | **Selection** | |
 | `Tab` | Toggle the mark on the entry under the cursor |
 | `Shift+↑` `Shift+↓` | Extend the marked range from the cursor |
@@ -136,6 +139,7 @@ actually does. `Esc` is context-sensitive: closes an overlay › clears marks
 | `n` | Create a new directory |
 | `d` `Delete` | Delete marked entries (or the entry under the cursor) — confirms with `y` |
 | `m` | Edit permissions (chmod) |
+| `Ctrl+C` / `C` | Copy the selected entries' full paths to the system clipboard — one per line / space-separated |
 | **Archives** | |
 | `z` | Zip marked entries (or the cursor entry) into a new archive |
 | `u` | Extract the archive under the cursor here |
@@ -145,7 +149,7 @@ actually does. `Esc` is context-sensitive: closes an overlay › clears marks
 | `s` / `S` | Cycle sort order / reverse it |
 | **App** | |
 | `?` | Show the help overlay (scrollable; `?` again or `Esc` closes it) |
-| `q` `Ctrl+C` | Quit |
+| `q` | Quit |
 
 ### File preview
 
